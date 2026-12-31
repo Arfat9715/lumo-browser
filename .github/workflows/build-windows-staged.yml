@@ -97,7 +97,9 @@ jobs:
         run: |
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
-          ./scripts/ci-stage.ps1 -Stage 1 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:${{ inputs.apply_lumo_patches }} -DeadlineMinutes $deadline -SmokeMode:$smoke
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          ./scripts/ci-stage.ps1 -Stage 1 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
         if: always()
@@ -215,7 +217,9 @@ jobs:
         run: |
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
-          ./scripts/ci-stage.ps1 -Stage 2 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:${{ inputs.apply_lumo_patches }} -DeadlineMinutes $deadline -SmokeMode:$smoke
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          ./scripts/ci-stage.ps1 -Stage 2 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
         if: always()
@@ -342,7 +346,9 @@ jobs:
         run: |
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
-          ./scripts/ci-stage.ps1 -Stage 3 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:${{ inputs.apply_lumo_patches }} -DeadlineMinutes $deadline -SmokeMode:$smoke
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          ./scripts/ci-stage.ps1 -Stage 3 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
         if: always()
@@ -469,7 +475,9 @@ jobs:
         run: |
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
-          ./scripts/ci-stage.ps1 -Stage 4 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:${{ inputs.apply_lumo_patches }} -DeadlineMinutes $deadline -SmokeMode:$smoke
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          ./scripts/ci-stage.ps1 -Stage 4 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
         if: always()
@@ -596,7 +604,9 @@ jobs:
         run: |
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
-          ./scripts/ci-stage.ps1 -Stage 5 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:${{ inputs.apply_lumo_patches }} -DeadlineMinutes $deadline -SmokeMode:$smoke
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          ./scripts/ci-stage.ps1 -Stage 5 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
         if: always()
@@ -723,7 +733,9 @@ jobs:
         run: |
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
-          ./scripts/ci-stage.ps1 -Stage 6 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:${{ inputs.apply_lumo_patches }} -DeadlineMinutes $deadline -SmokeMode:$smoke
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          ./scripts/ci-stage.ps1 -Stage 6 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
         if: always()
