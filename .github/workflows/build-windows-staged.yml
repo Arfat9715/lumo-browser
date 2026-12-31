@@ -98,7 +98,7 @@ jobs:
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
           $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
-          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
           ./scripts/ci-stage.ps1 -Stage 1 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
@@ -141,7 +141,7 @@ jobs:
         shell: pwsh
         run: |
           $bytes = 0
-          if (Test-Path $env:LUMO_CACHE_DIR) { $bytes = (Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
           Write-Host "CACHE_BYTES stage=1 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
       - name: Save sccache compiler cache (always, rolling)
         if: always()
@@ -218,7 +218,7 @@ jobs:
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
           $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
-          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
           ./scripts/ci-stage.ps1 -Stage 2 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
@@ -261,7 +261,7 @@ jobs:
         shell: pwsh
         run: |
           $bytes = 0
-          if (Test-Path $env:LUMO_CACHE_DIR) { $bytes = (Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
           Write-Host "CACHE_BYTES stage=2 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
       - name: Save sccache compiler cache (always, rolling)
         if: always()
@@ -347,7 +347,7 @@ jobs:
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
           $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
-          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
           ./scripts/ci-stage.ps1 -Stage 3 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
@@ -390,7 +390,7 @@ jobs:
         shell: pwsh
         run: |
           $bytes = 0
-          if (Test-Path $env:LUMO_CACHE_DIR) { $bytes = (Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
           Write-Host "CACHE_BYTES stage=3 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
       - name: Save sccache compiler cache (always, rolling)
         if: always()
@@ -476,7 +476,7 @@ jobs:
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
           $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
-          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
           ./scripts/ci-stage.ps1 -Stage 4 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
@@ -519,7 +519,7 @@ jobs:
         shell: pwsh
         run: |
           $bytes = 0
-          if (Test-Path $env:LUMO_CACHE_DIR) { $bytes = (Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
           Write-Host "CACHE_BYTES stage=4 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
       - name: Save sccache compiler cache (always, rolling)
         if: always()
@@ -605,7 +605,7 @@ jobs:
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
           $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
-          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
           ./scripts/ci-stage.ps1 -Stage 5 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
@@ -648,7 +648,7 @@ jobs:
         shell: pwsh
         run: |
           $bytes = 0
-          if (Test-Path $env:LUMO_CACHE_DIR) { $bytes = (Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
           Write-Host "CACHE_BYTES stage=5 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
       - name: Save sccache compiler cache (always, rolling)
         if: always()
@@ -734,7 +734,7 @@ jobs:
           $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
           $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
           $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
-          New-Item -ItemType Directory -Path $env:LUMO_LOG_DIR -Force | Out-Null
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
           ./scripts/ci-stage.ps1 -Stage 6 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
       - name: Check checkpoint exists
         id: checkpoint-check
@@ -777,7 +777,7 @@ jobs:
         shell: pwsh
         run: |
           $bytes = 0
-          if (Test-Path $env:LUMO_CACHE_DIR) { $bytes = (Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
           Write-Host "CACHE_BYTES stage=6 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
       - name: Save sccache compiler cache (always, rolling)
         if: always()
