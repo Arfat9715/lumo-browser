@@ -23,7 +23,7 @@
     3. Inject Lumo patches (only when -ApplyLumoPatches) and the
        compiler-cache wrapper (cc_wrapper) into upstream's patch series /
        flags file, so they apply after upstream patches, before GN.
-    4. Run upstream build.py --ci -j 3 until the stage deadline.
+    4. Run upstream build.py --ci -j 2 until the stage deadline.
        Source download + patching repeat every stage (that is the slow
        part); compilation of unchanged files should hit the restored
        compiler cache instead of recompiling.
@@ -72,8 +72,12 @@ param(
     [switch]$ApplyLumoPatches,
 
     [Parameter(Mandatory = $true)]
-    [ValidateRange(10, 340)]
+    [ValidateRange(5, 340)]
     [double]$DeadlineMinutes,
+
+    # Smoke mode: no clone/SDK/compile. Proves checkpoint + log artifact +
+    # actions/cache resume + sccache hit across 2 stages, cheaply.
+    [switch]$SmokeMode,
 
     # Hard cap for the whole checkpoint artifact. Default keeps
     # old+new overlap (2 x 240 MB) under the 500 MB free limit.
@@ -89,7 +93,7 @@ param(
 
     # Fail fast below this much free disk on the work drive.
     [ValidateRange(10, 200)]
-    [int]$MinFreeDiskGB = 40,
+    [int]$MinFreeDiskGB = 42,
 
     # Short fixed path: build trees embed absolute paths, and long
     # paths break Chromium tooling. Same path every stage.
@@ -124,6 +128,10 @@ if ($script:ExternalCacheDir) {
     $script:CacheDir = Join-Path $WorkRoot 'compiler-cache'
 }
 $script:CacheTool = $null   # 'sccache', 'ccache', or $null (no resume cache)
+$script:Phase = 'init'
+$script:StageError = $null
+$script:LogArtifactDir = $env:LUMO_LOG_DIR
+if (-not $script:LogArtifactDir) { $script:LogArtifactDir = Join-Path $WorkRoot 'log-out' }
 
 # UNVERIFIED: if upstream build.py --ci stops itself at some internal
 # limit, its exit code / log wording at the pinned tag is unknown.
@@ -514,6 +522,8 @@ function Inject-LumoPatches {
                        'so the compiler cache will not be used this stage.'
         } else {
             $existing = Get-Content $flagsFile -Raw
+            $winFlags = Join-Path $script:UpstreamDir 'flags.windows.gn'
+            if (Test-Path $winFlags) { $existing += "`n" + (Get-Content $winFlags -Raw) }
             $added = @()
             foreach ($line in $extraArgs) {
                 $key = ($line -split '=')[0].Trim()
@@ -709,6 +719,9 @@ function New-Manifest([hashtable]$Build) {
         cacheSizeMB       = Get-DirSizeMB $script:CacheDir
         checkpointBudgetMB = $CheckpointBudgetMB
         externalCacheDir  = [bool]$script:ExternalCacheDir
+        phase             = $script:Phase
+        smokeMode         = [bool]$SmokeMode
+        error             = $script:StageError
         createdUtc        = (Get-Date).ToUniversalTime().ToString('o')
         elapsedMinutes    = [math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)
     }
@@ -735,6 +748,7 @@ function Limit-CacheSize([int]$CapMB) {
 
 function Save-Checkpoint([hashtable]$Build) {
     Write-Step "Packing small checkpoint (budget $CheckpointBudgetMB MB, free-tier safe)"
+    if ($script:ExternalCacheDir) { Limit-CacheSize 4000 }
     Reset-Dir $script:CheckpointDir
 
     $stageDir = Join-Path $WorkRoot 'checkpoint-stage'
@@ -760,10 +774,19 @@ function Save-Checkpoint([hashtable]$Build) {
             Copy-Item $script:CacheDir $stagedCache -Recurse
         }
         if (Test-Path $archive) { Remove-Item $archive -Force }
-        # sccache files are already compressed; -mx=5 balances size/time.
-        Invoke-Checked $script:SevenZip @(
-            'a', '-t7z', '-mx=5', '-mmt=on', $archive, "$stageDir\*"
-        ) -OkExitCodes @(0, 1) -What '7z pack checkpoint' | Out-Null
+        if ($script:SevenZip) {
+            # sccache files are already compressed; -mx=5 balances size/time.
+            Invoke-Checked $script:SevenZip @(
+                'a', '-t7z', '-mx=5', '-mmt=on', $archive, "$stageDir\*"
+            ) -OkExitCodes @(0, 1) -What '7z pack checkpoint' | Out-Null
+        } else {
+            # Toolchain died before 7-Zip was found: still ship a checkpoint
+            # (manifest + log tails). Zip format under the .7z name; the
+            # restore side extracts with 7-Zip, which reads zip fine.
+            Write-Warn '7-Zip unavailable; packing checkpoint with Compress-Archive fallback.'
+            Compress-Archive -Path "$stageDir\*" -DestinationPath "$archive.zip" -Force
+            Move-Item "$archive.zip" $archive -Force
+        }
 
         $totalMB = Get-DirSizeMB $script:CheckpointDir
         Write-Host "Checkpoint size: $totalMB MB (budget $CheckpointBudgetMB MB, attempt $attempt)"
@@ -861,36 +884,151 @@ function Set-FinishedOutput([bool]$Finished) {
     Write-Host "finished=$value"
 }
 
+
+function Save-LogArtifact {
+    # Always leave a small log bundle for the workflow to upload, even when
+    # the stage dies before compile. Never throws.
+    try {
+        New-Item -ItemType Directory -Path $script:LogArtifactDir -Force | Out-Null
+        $lines = @(
+            "stage=$Stage smoke=$([bool]$SmokeMode) phase=$script:Phase",
+            "upstreamTag=$UpstreamTag version=$LumoVersion patches=$([bool]$ApplyLumoPatches)",
+            "cacheTool=$script:CacheTool cacheDir=$script:CacheDir cacheMB=$(Get-DirSizeMB $script:CacheDir)",
+            "error=$script:StageError",
+            "elapsedMinutes=$([math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1))"
+        )
+        $lines | Set-Content (Join-Path $script:LogArtifactDir 'stage-summary.txt') -Encoding utf8
+        if (Test-Path $script:LogDir) {
+            Get-ChildItem $script:LogDir -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
+                ForEach-Object {
+                    Get-Content $_.FullName -Tail 500 -ErrorAction SilentlyContinue |
+                        Set-Content (Join-Path $script:LogArtifactDir ("tail-" + $_.Name)) -Encoding utf8
+                }
+        }
+    } catch { Write-Warn "Save-LogArtifact failed (ignored): $($_.Exception.Message)" }
+}
+
+function Test-ToolchainSmoke {
+    # Light toolchain for smoke: python/git/7z/sccache only. No pip, no SDK
+    # install, no disk reclaim - smoke must stay cheap (~minutes).
+    Write-Step 'Smoke toolchain checks (light)'
+    $script:Python = Find-Tool 'python'; if (-not $script:Python) { $script:Python = Find-Tool 'python3' }
+    $script:Git = Find-Tool 'git'
+    $script:SevenZip = Find-Tool '7z' @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")
+    if (-not $script:SevenZip) { Write-Warn '7-Zip not found; checkpoint will use Compress-Archive fallback.' }
+    if (Find-Tool 'sccache') { $script:CacheTool = 'sccache' }
+    else {
+        $sccacheVersion = 'v0.23.0'
+        $sccacheZip = "sccache-$sccacheVersion-x86_64-pc-windows-msvc.zip"
+        $sccacheDir = Join-Path $WorkRoot 'tools\sccache'
+        New-Item -ItemType Directory -Path $sccacheDir -Force | Out-Null
+        $zipPath = Join-Path $env:TEMP $sccacheZip
+        Invoke-DownloadRetry -Uri "https://github.com/mozilla/sccache/releases/download/$sccacheVersion/$sccacheZip" -OutFile $zipPath
+        Expand-Archive -Path $zipPath -DestinationPath $sccacheDir -Force
+        $exe = Get-ChildItem $sccacheDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+        if (-not $exe) { throw 'sccache.exe not found after extract (smoke).' }
+        $env:PATH = "$($exe.DirectoryName);$env:PATH"
+        $script:CacheTool = 'sccache'
+    }
+    Write-Host "Smoke cache tool: $script:CacheTool | cache dir: $script:CacheDir | cache MB: $(Get-DirSizeMB $script:CacheDir)"
+}
+
+function Invoke-SmokeBuild {
+    # Compile one tiny deterministic file through sccache. Stage 1 fills the
+    # cache; stage 2 must HIT it, proving actions/cache resume end to end.
+    Write-Step 'Smoke compile through sccache (cache proof)'
+    $smokeDir = Join-Path $WorkRoot 'smoke'
+    New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+    $src = Join-Path $smokeDir 'lumo_smoke.cpp'
+    @(
+        '#include <cstdio>',
+        'static int lumo_smoke_value() { return 42; }',
+        'int main() { std::printf("%d\n", lumo_smoke_value()); return 0; }'
+    ) | Set-Content $src -Encoding ascii
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $cl = $null
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -products * -property installationPath
+        if ($vsPath) {
+            $cl = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter 'cl.exe' -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+        }
+    }
+    if (-not $cl) { throw 'cl.exe not found via vswhere (smoke cannot prove sccache/MSVC cache).' }
+    $obj = Join-Path $smokeDir 'lumo_smoke.obj'
+    if (Test-Path $obj) { Remove-Item $obj -Force }
+    $code = Invoke-Logged 'sccache' @($cl.FullName, '/nologo', '/c', $src, "/Fo$obj") -WorkingDirectory $smokeDir -TimeoutMinutes 10
+    if ($code -ne 0) { throw "Smoke compile failed with exit code $code." }
+    $statsFile = Join-Path $script:LogDir 'sccache-smoke-stats.txt'
+    Invoke-Logged 'sccache' @('--show-stats') -LogFile $statsFile | Out-Null
+    $stats = ''
+    if (Test-Path $statsFile) { $stats = Get-Content $statsFile -Raw }
+    $hits = 0
+    if ($stats -match 'Cache hits\s+(\d+)') { $hits = [int]$Matches[1] }
+    Write-Host "SMOKE sccache hits=$hits cacheMB=$(Get-DirSizeMB $script:CacheDir) stage=$Stage"
+    if ($Stage -ge 2 -and $hits -le 0) {
+        throw 'SMOKE FAIL: stage 2 sccache hits = 0. actions/cache resume is NOT proven.'
+    }
+    return @{ Finished = $false; DeadlineHit = $false; ExitCode = 0; NinjaProgress = "smoke hits=$hits" }
+}
+
 # ---------------------------------------------------------------- main
 Write-Host "Lumo Browser staged build - stage $Stage/6, upstream $UpstreamTag, " +
-           "version $LumoVersion, patches=$([bool]$ApplyLumoPatches), deadline $DeadlineMinutes min"
+           "version $LumoVersion, patches=$([bool]$ApplyLumoPatches), deadline $DeadlineMinutes min, smoke=$([bool]$SmokeMode)"
 Write-Host 'Free-cache mode: checkpoint is a small compiler-cache artifact, never the build tree.'
 
-New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
-Test-Toolchain
-Restore-Checkpoint
-Get-Upstream
-Inject-LumoPatches
-Start-CacheServer
+$build = @{ Finished = $false; DeadlineHit = $false; ExitCode = $null; NinjaProgress = $null }
 $buildError = $null
 try {
-    $results = @(Invoke-Build)
-    $build = $results | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
-    if (-not $build) { throw 'Invoke-Build returned no result hashtable.' }
+    New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
+    if ($SmokeMode) {
+        $script:Phase = 'smoke-toolchain'; Test-ToolchainSmoke
+        $script:Phase = 'restore-checkpoint'; Restore-Checkpoint
+        $script:Phase = 'smoke-cache-server'; Start-CacheServer
+        $script:Phase = 'smoke-build'
+        $results = @(Invoke-SmokeBuild)
+        $found = $results | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+        if ($found) { $build = $found }
+    } else {
+        $script:Phase = 'toolchain'; Test-Toolchain
+        $script:Phase = 'restore-checkpoint'; Restore-Checkpoint
+        $script:Phase = 'clone-upstream'; Get-Upstream
+        $script:Phase = 'inject-patches'; Inject-LumoPatches
+        $script:Phase = 'cache-server'; Start-CacheServer
+        $script:Phase = 'build'
+        $results = @(Invoke-Build)
+        $found = $results | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+        if (-not $found) { throw 'Invoke-Build returned no result hashtable.' }
+        $build = $found
+    }
+    $script:Phase = 'done'
 } catch {
+    # ANY failure (toolchain/clone/patch/compile) lands here and still
+    # checkpoints + logs below. Run #6 lost everything because pre-build
+    # steps ran outside this protection.
     $buildError = $_
-    $build = @{ Finished = $false; DeadlineHit = $false; ExitCode = $null; NinjaProgress = $null }
-    Write-Warn "Build step failed; checkpointing cache progress before failing: $($_.Exception.Message)"
+    $script:StageError = $_.Exception.Message
+    Write-Warn "Stage failed in phase '$script:Phase'; checkpointing progress before failing: $($_.Exception.Message)"
 } finally {
     Stop-CacheServer
 }
 
-if ($build['Finished'] -and -not $buildError) {
-    Save-FinalPackage $build
-    Set-FinishedOutput $true
-} else {
-    Save-Checkpoint $build
-    Set-FinishedOutput $false
+try {
+    if ($build['Finished'] -and -not $buildError -and -not $SmokeMode) {
+        $script:Phase = 'package'; Save-FinalPackage $build
+        Set-FinishedOutput $true
+    } else {
+        $script:Phase = 'checkpoint'; Save-Checkpoint $build
+        Set-FinishedOutput $false
+    }
+} catch {
+    # Checkpoint failure must never mask the root error.
+    Write-Warn "Checkpoint/package step failed (root error preserved): $($_.Exception.Message)"
+    if (-not $buildError) { $buildError = $_; $script:StageError = $_.Exception.Message }
+    try { Set-FinishedOutput $false } catch { }
+} finally {
+    Save-LogArtifact
 }
 if ($buildError) { throw $buildError }
 Write-Step "Stage $Stage done in $([math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)) min"
