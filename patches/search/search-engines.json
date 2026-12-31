@@ -1,0 +1,118 @@
+{
+  "_comment": "Lumo Browser search engine picker তালিকা (2026-12-31)। Default Lumo Search; user Settings থেকে বদলাতে পারবে, update-এ জোর করে default ফিরবে না। URL template গুলো প্রতিটা engine-এর public OpenSearch/search URL format থেকে যাচাই করা। একই তালিকা fork-এর agent UI-তে আছে: fork/agent/apps/app/lib/search/search-engines.ts — দুই জায়গা মিলিয়ে রাখতে হবে। Trademark নোট: Google/Bing/DuckDuckGo/Brave/Yahoo/Yandex/Ecosia/Startpage/Mojeek নাম শুধু তালিকায় তথ্য হিসেবে plain text-এ যাবে, কোনো logo/icon ব্যবহার নয়, নিজের brand হিসেবে দাবি নয়।",
+  "_favicon_note": "তৃতীয় পক্ষের favicon/logo bundle করা হবে না (trademark)। Picker-এ নাম plain text; browser নিজে engine-এর site থেকে favicon আনলে সেটা Chromium-এর স্বাভাবিক আচরণ।",
+  "_suggest_note": "suggest_url যেখানে দেওয়া আছে সেগুলো পরিচিত public autocomplete endpoint; base এলে প্রতিটা আসলেই উত্তর দেয় কিনা যাচাই করতে হবে, না দিলে বাদ। Yahoo/Yandex/Startpage/Mojeek-এ suggest দেওয়া হয়নি (নিশ্চিত endpoint যাচাই হয়নি)।",
+  "_type": "config — Chromium base এলে এই মানগুলো prepopulated_engines-এ বসবে (../0002-default-search.patch দেখো)। Compile-test হয়নি।",
+  "default_engine_id": "lumo",
+  "engines": [
+    {
+      "_placeholder": "search.example.com = আসল Lumo Search domain (SEARCH-PLAN.md — VPS+domain এখনো নেই)। Instance URL user বদলাতে পারবে: search-provider.json দেখো।",
+      "best_for": "Private search everywhere",
+      "id": "lumo",
+      "is_default": true,
+      "keyword": "lumo",
+      "name": "Lumo Search",
+      "privacy_note_bn": "Tracking/profile/ads নেই। Metasearch (SearXNG): upstream engine-রা Lumo server-কে দেখে, user-কে নয়।",
+      "privacy_note_en": "No tracking, no profile, no ads. Metasearch (SearXNG): upstream engines see the Lumo server, not you.",
+      "search_url": "https://search.example.com/search?q={searchTerms}",
+      "suggest_url": "https://search.example.com/autocompleter?q={searchTerms}",
+      "tracks_user": false
+    },
+    {
+      "best_for": "Best results and local results (incl. Bangladesh)",
+      "id": "google",
+      "keyword": "google",
+      "name": "Google",
+      "privacy_note_bn": "Tracking করে, বিজ্ঞাপনের জন্য profile বানায়।",
+      "privacy_note_en": "Tracks you and builds an ad profile.",
+      "search_url": "https://www.google.com/search?q={searchTerms}",
+      "suggest_url": "https://www.google.com/complete/search?client=chrome&q={searchTerms}",
+      "tracks_user": true
+    },
+    {
+      "best_for": "English / US results, video search",
+      "id": "bing",
+      "keyword": "bing",
+      "name": "Bing",
+      "privacy_note_bn": "Microsoft tracking করে, বিজ্ঞাপনের জন্য profile বানায়।",
+      "privacy_note_en": "Microsoft tracks you and builds an ad profile.",
+      "search_url": "https://www.bing.com/search?q={searchTerms}",
+      "suggest_url": "https://www.bing.com/osjson.aspx?query={searchTerms}",
+      "tracks_user": true
+    },
+    {
+      "best_for": "Private everyday search, global English",
+      "id": "duckduckgo",
+      "keyword": "duckduckgo",
+      "name": "DuckDuckGo",
+      "privacy_note_bn": "Tracking/profile নেই। Result বেশিরভাগ Bing থেকে আসে।",
+      "privacy_note_en": "No tracking, no profile. Results are mostly Bing-sourced.",
+      "search_url": "https://duckduckgo.com/?q={searchTerms}",
+      "suggest_url": "https://duckduckgo.com/ac/?q={searchTerms}&type=list",
+      "tracks_user": false
+    },
+    {
+      "best_for": "English and tech topics",
+      "id": "brave",
+      "keyword": "brave",
+      "name": "Brave Search",
+      "privacy_note_bn": "Tracking/profile নেই। নিজের স্বাধীন index আছে।",
+      "privacy_note_en": "No tracking, no profile. Own independent index.",
+      "search_url": "https://search.brave.com/search?q={searchTerms}",
+      "suggest_url": "https://search.brave.com/api/suggest?q={searchTerms}",
+      "tracks_user": false
+    },
+    {
+      "best_for": "US results, Yahoo services users",
+      "id": "yahoo",
+      "keyword": "yahoo",
+      "name": "Yahoo",
+      "privacy_note_bn": "Tracking করে, profile বানায়। Result Bing থেকে আসে।",
+      "privacy_note_en": "Tracks you and builds an ad profile. Results powered by Bing.",
+      "search_url": "https://search.yahoo.com/search?p={searchTerms}",
+      "tracks_user": true
+    },
+    {
+      "best_for": "Russia / CIS region, strong image search",
+      "id": "yandex",
+      "keyword": "yandex",
+      "name": "Yandex",
+      "privacy_note_bn": "Tracking করে, profile বানায়।",
+      "privacy_note_en": "Tracks you and builds a profile.",
+      "search_url": "https://yandex.com/search/?text={searchTerms}",
+      "tracks_user": true
+    },
+    {
+      "best_for": "Europe, eco-minded users",
+      "id": "ecosia",
+      "keyword": "ecosia",
+      "name": "Ecosia",
+      "privacy_note_bn": "Privacy-বান্ধব, profile বিক্রি করে না; বিজ্ঞাপনের টাকায় গাছ লাগায়। Result Bing/Google থেকে।",
+      "privacy_note_en": "Privacy-friendly, no profile selling; ad money funds tree planting. Results Bing/Google-sourced.",
+      "search_url": "https://www.ecosia.org/search?q={searchTerms}",
+      "suggest_url": "https://ac.ecosia.org/autocomplete?q={searchTerms}&type=list",
+      "tracks_user": false
+    },
+    {
+      "best_for": "Google-quality results without Google tracking",
+      "id": "startpage",
+      "keyword": "startpage",
+      "name": "Startpage",
+      "privacy_note_bn": "Tracking/profile নেই। Google-এর result, পরিচয় গোপন রেখে।",
+      "privacy_note_en": "No tracking, no profile. Google-sourced results, anonymised.",
+      "search_url": "https://www.startpage.com/sp/search?query={searchTerms}",
+      "tracks_user": false
+    },
+    {
+      "best_for": "Independent results, English",
+      "id": "mojeek",
+      "keyword": "mojeek",
+      "name": "Mojeek",
+      "privacy_note_bn": "Tracking নেই। নিজের স্বাধীন index (UK), বড় engine-দের চেয়ে ছোট।",
+      "privacy_note_en": "No tracking. Own independent index (UK), smaller than the big engines.",
+      "search_url": "https://www.mojeek.com/search?q={searchTerms}",
+      "tracks_user": false
+    }
+  ],
+  "user_can_change": true
+}
