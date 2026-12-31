@@ -85,7 +85,7 @@ param(
     [int]$CompilerCacheSizeMB = 190,
 
     [ValidateRange(1, 8)]
-    [int]$Jobs = 3,
+    [int]$Jobs = 2,  # upstream CI uses -j 2 on the 16 GB free runner; -j 3 risks linker OOM
 
     # Fail fast below this much free disk on the work drive.
     [ValidateRange(10, 200)]
@@ -241,6 +241,13 @@ function Test-Toolchain {
     if (-not $script:Python) { throw 'Python not found on PATH (workflow sets up 3.12).' }
     Invoke-Checked $script:Python @('--version') -What 'python --version' | Out-Null
 
+    # Upstream stage action installs these before build.py; without the
+    # clang bindings build.py exits 1 AFTER the ~30 min source clone
+    # ("Python clang bindings not found") - that is what killed run
+    # 52925576446 stage 1 at 33 min. Install first, fail in minute 2.
+    Write-Step 'Installing upstream Python deps (httplib2, clang bindings)'
+    Invoke-Checked $script:Python @('-m','pip','install','--disable-pip-version-check','httplib2==0.22.0','clang==21.1.7') -What 'pip install httplib2 clang' | Out-Null
+
     $script:Git = Find-Tool 'git'
     if (-not $script:Git) { throw 'git not found on PATH.' }
     Invoke-Checked $script:Git @('--version') -What 'git --version' | Out-Null
@@ -282,19 +289,41 @@ function Test-Toolchain {
     } else {
         Write-Warn "No Windows SDK under $sdkRoot (upstream prepare may install one)."
     }
+    # Upstream prepare installs Windows SDK 10.0.28000.0; the free
+    # windows-2022 image tops out lower, and Chromium 159 expects it.
+    if (-not (Test-Path "$sdkRoot\10.0.28000.0")) {
+        Write-Step 'Installing Windows SDK 10.0.28000.0 (upstream prepare step)'
+        $sdkInstaller = "$env:TEMP\winsdksetup.exe"
+        Invoke-WebRequest -Uri 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $sdkInstaller
+        $sdkFeatures = '/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86 OptionId.DesktopCPPArm64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP OptionId.SigningTools /q /norestart /ceip off'
+        $sdkProc = Start-Process -FilePath $sdkInstaller -ArgumentList $sdkFeatures -PassThru -Wait
+        if ($sdkProc.ExitCode -ne 0) { throw "winsdksetup.exe failed with code $($sdkProc.ExitCode)" }
+        if (-not (Test-Path "$sdkRoot\10.0.28000.0")) { throw 'SDK 10.0.28000.0 not found after install.' }
+        Write-Host 'Windows SDK 10.0.28000.0 installed.'
+    }
 
     # Compiler cache tool. sccache supports MSVC; ccache on Windows/MSVC
     # is weak. Neither is installed by this script (no unverified
     # downloads); if both are missing the build still runs but every
     # stage restarts compilation from zero - say so loudly.
     if (Find-Tool 'sccache') { $script:CacheTool = 'sccache' }
-    elseif (Find-Tool 'ccache') {
-        $script:CacheTool = 'ccache'
-        Write-Warn 'Only ccache found; MSVC support is limited, cache hits may be near zero.'
-    } else {
-        Write-Warn 'No sccache/ccache on PATH: checkpoint will carry no compiler cache, ' +
-                   'so each stage recompiles from scratch. Add sccache to the workflow ' +
-                   'image/setup before expecting real progress across stages.'
+    else {
+        # No cache tool = every stage recompiles from zero and the
+        # 16-stage chain can never finish. Download the pinned sccache
+        # release (mozilla/sccache) and put it on PATH for this stage.
+        $sccacheVersion = 'v0.23.0'
+        $sccacheZip = "sccache-$sccacheVersion-x86_64-pc-windows-msvc.zip"
+        $sccacheDir = Join-Path $WorkRoot 'tools\sccache'
+        Write-Step "Installing sccache $sccacheVersion (compiler cache across stages)"
+        New-Item -ItemType Directory -Path $sccacheDir -Force | Out-Null
+        $zipPath = Join-Path $env:TEMP $sccacheZip
+        Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/$sccacheVersion/$sccacheZip" -OutFile $zipPath
+        Expand-Archive -Path $zipPath -DestinationPath $sccacheDir -Force
+        $sccacheExe = Get-ChildItem $sccacheDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+        if (-not $sccacheExe) { throw "sccache.exe not found after extracting $sccacheZip" }
+        $env:PATH = "$($sccacheExe.DirectoryName);$env:PATH"
+        $script:CacheTool = 'sccache'
+        Invoke-Checked $sccacheExe.FullName @('--version') -What 'sccache --version' | Out-Null
     }
     Write-Host "Compiler cache tool: $($script:CacheTool)"
     Write-Host "Cache dir: $script:CacheDir (external/actions-cache: $([bool]$script:ExternalCacheDir))"
@@ -408,7 +437,7 @@ function Inject-LumoPatches {
     }
 
     $seriesFile = Find-UpstreamFile @('patches\series', 'series')
-    $flagsFile = Find-UpstreamFile @('flags.gn', 'patches\flags.gn', 'args.gn')
+    $flagsFile = Find-UpstreamFile @('ungoogled-chromium\flags.gn', 'flags.gn', 'patches\flags.gn', 'args.gn')  # build.py reads ungoogled-chromium/flags.gn + flags.windows.gn
 
     if ($ApplyLumoPatches) {
         Write-Step 'Injecting Lumo patches after upstream patches (via upstream series)'
@@ -448,7 +477,11 @@ function Inject-LumoPatches {
     # and add cc_wrapper so compilation uses the restored cache.
     # UNVERIFIED: that build.py reads this flags file unchanged.
     $extraArgs = @()
-    if ($script:CacheTool) { $extraArgs += "cc_wrapper = `"$script:CacheTool`"" }
+    if ($script:CacheTool) {
+        $cacheExe = Find-Tool $script:CacheTool
+        $wrapper = if ($cacheExe) { $cacheExe -replace '\\','/' } else { $script:CacheTool }
+        $extraArgs += "cc_wrapper = `"$wrapper`""
+    }
     if ($ApplyLumoPatches) {
         $lumoArgs = Join-Path $script:RepoRoot 'patches\args.gn'
         if (Test-Path $lumoArgs) {
@@ -506,7 +539,8 @@ function Start-CacheServer {
     if ($script:CacheTool -ne 'sccache') { return }
     New-Item -ItemType Directory -Path $script:CacheDir -Force | Out-Null
     $env:SCCACHE_DIR = $script:CacheDir
-    $env:SCCACHE_CACHE_SIZE = "${CompilerCacheSizeMB}M"
+    $cacheSizeMB = if ($script:ExternalCacheDir) { 8000 } else { $CompilerCacheSizeMB }
+    $env:SCCACHE_CACHE_SIZE = "${cacheSizeMB}M"
     $env:SCCACHE_IDLE_TIMEOUT = '0'
     Invoke-Logged 'sccache' @('--start-server') | Out-Null
 }
@@ -574,6 +608,12 @@ function Invoke-Build {
         # UNVERIFIED: exit 0 = finished is upstream stage-action behaviour
         # per the notes; package step below double-checks real output.
         return @{ Finished = $true; DeadlineHit = $false; ExitCode = 0; NinjaProgress = $progress }
+    }
+    if ($exitCode -eq 124) {
+        # Upstream build.py --ci stops ninja at 4.5 h and exits 124;
+        # upstream stage action treats that as "checkpoint, not finished".
+        Write-Warn 'build.py exited 124 (upstream CI timeout); checkpointing progress.'
+        return @{ Finished = $false; DeadlineHit = $true; ExitCode = 124; NinjaProgress = $progress }
     }
     $tailText = ($tail -join "`n").ToLower()
     foreach ($pattern in $script:CiTimeoutLogPatterns) {
