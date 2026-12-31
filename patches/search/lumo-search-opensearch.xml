@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Lumo Search — OpenSearch description (config, patch নয়)
+  PLACEHOLDER: search.example.com-এর জায়গায় আসল Lumo Search instance-এর
+  domain বসাতে হবে (SEARCH-PLAN.md: VPS + domain এখনো নেই, local instance
+  http://127.0.0.1:8080)। Domain না আসা পর্যন্ত এই ফাইল release-এ যাবে না।
+  User চাইলে Settings -> Search engine থেকে অন্য engine বেছে নিতে পারবে —
+  জোর করে আটকে রাখা নয় (CHROMIUM-BASE-PLAN.md §2)।
+  সৎ পরিচয়: Lumo Search = SearXNG (AGPL-3.0) metasearch, নিজের index নয়।
+-->
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Lumo Search</ShortName>
+  <Description>Private search by Arafat Labs, powered by SearXNG. Queries are not logged.</Description>
+  <InputEncoding>UTF-8</InputEncoding>
+  <Image width="16" height="16" type="image/png">https://search.example.com/favicon.ico</Image>
+  <Url type="text/html" method="GET" template="https://search.example.com/search?q={searchTerms}"/>
+  <!-- SearXNG autocomplete: instance-এ search.formats-এ json চালু থাকলে তবেই;
+       না থাকলে এই লাইন বাদ দিতে হবে (যাচাই বাকি)। -->
+  <Url type="application/x-suggestions+json" method="GET" template="https://search.example.com/autocompleter?q={searchTerms}"/>
+</OpenSearchDescription>
