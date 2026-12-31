@@ -1,0 +1,14 @@
+{
+  "_comment": "Update config placeholder. ধরন: config। এখন কোনো update server নেই; এই URL placeholder দিয়ে auto-update চালু করা যাবে না।",
+  "update_url_placeholder": "https://updates.example.com/lumo/appcast.xml",
+  "channel": "stable",
+  "check_interval_hours": 24,
+  "auto_download": false,
+  "require_signature_verification": true,
+  "_rules": [
+    "Signature/hash যাচাই ছাড়া auto-update কখনো চালু নয় (CHROMIUM-BASE-PLAN.md §5)।",
+    "Google/BrowserOS-এর update URL ব্যবহার নয় — নিজের feed।",
+    "Update popup design: ../../design/update-popup.html",
+    "কোনো মাসে security update দেরি হলে app/website-এ সৎভাবে জানাতে হবে (plan §7)।"
+  ]
+}
