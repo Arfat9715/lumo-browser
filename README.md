@@ -36,19 +36,19 @@ anywhere are welcome to collaborate — like Linux, this grows together.
 
 | | |
 |---|---|
-| 🤖 **AI agent sidebar** | An agent that can see and work with the page beside it |
-| 🧠 **Every AI model** | One picker for all current and future models — bring your own key or run a local model; nothing is preselected |
-| 🛡️ **Ad & tracker blocking** | Brave-style blocking system (adblock-rust), on by default |
-| 🔍 **Lumo Search** | Private search by default, plus Google, Bing, DuckDuckGo, Brave Search, Yahoo, Yandex, Ecosia, Startpage and Mojeek to choose from |
-| 🧩 **Extensions** | Chrome and Microsoft Edge extensions, plus Developer mode to load your own |
-| ⬇️ **Fast downloads** | Parallel download in parts, like a download manager, built in |
-| 🧲 **Torrent** | Magnet links and `.torrent` files inside the browser |
-| 🕶️ **Dark Web Access** | A separate Tor window; `.onion` links open only through Tor, never normal DNS |
-| 🌐 **VPN config import** | Bring your own WireGuard/OpenVPN configuration |
-| 🔑 **Passwords** | Saved locally on your PC with Windows encryption — never uploaded |
-| 😴 **Low RAM** | Sleeping tabs keep many tabs open without eating your device |
-| 🔄 **Auto-update** | New versions ask first, then install from inside the browser |
-| 🌍 **Bengali + English** | Made in Bangladesh, for the world |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/robot-fill.svg" width="20" height="20" alt="AI agent"> **AI agent sidebar** | An agent that can see and work with the page beside it |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/brain-fill.svg" width="20" height="20" alt="AI models"> **Every AI model** | One picker for all current and future models — bring your own key or run a local model; nothing is preselected |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/shield-check-fill.svg" width="20" height="20" alt="Shield"> **Ad & tracker blocking** | Brave-style blocking system (adblock-rust), on by default |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/magnifying-glass-fill.svg" width="20" height="20" alt="Search"> **Lumo Search** | Private search by default, plus Google, Bing, DuckDuckGo, Brave Search, Yahoo, Yandex, Ecosia, Startpage and Mojeek to choose from |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/puzzle-piece-fill.svg" width="20" height="20" alt="Extensions"> **Extensions** | Chrome and Microsoft Edge extensions, plus Developer mode to load your own |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/download-simple-fill.svg" width="20" height="20" alt="Download"> **Fast downloads** | Parallel download in parts, like a download manager, built in |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/magnet-fill.svg" width="20" height="20" alt="Torrent"> **Torrent** | Magnet links and `.torrent` files inside the browser |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/eye-slash-fill.svg" width="20" height="20" alt="Dark Web Access"> **Dark Web Access** | A separate Tor window; `.onion` links open only through Tor, never normal DNS |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/globe-fill.svg" width="20" height="20" alt="VPN"> **VPN config import** | Bring your own WireGuard/OpenVPN configuration |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/key-fill.svg" width="20" height="20" alt="Passwords"> **Passwords** | Saved locally on your PC with Windows encryption — never uploaded |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/moon-fill.svg" width="20" height="20" alt="Low RAM"> **Low RAM** | Sleeping tabs keep many tabs open without eating your device |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/arrows-clockwise-fill.svg" width="20" height="20" alt="Auto-update"> **Auto-update** | New versions ask first, then install from inside the browser |
+| <img src="https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/fill/translate-fill.svg" width="20" height="20" alt="Languages"> **Multiple languages** | Made in Bangladesh, for the world |
 
 ### Honest limits
 
