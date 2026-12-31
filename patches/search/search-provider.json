@@ -1,0 +1,14 @@
+{
+  "_comment": "Lumo Search default provider config. ধরন: config। PLACEHOLDER domain বদলাতে হবে। এই মানগুলো 0002 patch-এ prepopulated_engines-এ বসে; user Settings থেকে বদলাতে পারবে।",
+  "name": "Lumo Search",
+  "keyword": "lumo",
+  "favicon_url": "https://search.example.com/favicon.ico",
+  "search_url": "https://search.example.com/search?q={searchTerms}",
+  "suggest_url": "https://search.example.com/autocompleter?q={searchTerms}",
+  "instance_url_configurable": true,
+  "instance_url_pref": "lumo.search.instance_url",
+  "instance_url_default": "https://search.example.com",
+  "_note_instance": "Settings-এ instance URL বদলানোর option দিতে হবে যাতে user নিজের/self-hosted SearXNG বসাতে পারে। সেই Settings UI এখনো বানানো হয়নি — base এলে WebUI patch লাগবে (যাচাই বাকি)। ততদিন user পুরো search engine-ই বদলাতে পারবে Chromium-এর নিজের Settings দিয়ে।",
+  "engines_file": "search-engines.json",
+  "_note_engines": "Picker-এর পুরো তালিকা (10টা engine, default Lumo) search-engines.json-এ। এই ফাইল শুধু Lumo provider-এর মান রাখে।"
+}
