@@ -1,0 +1,1631 @@
+# ============================================================================
+# Lumo Browser — Windows x64 staged build (GitHub Actions) — DRAFT, UNTESTED
+#
+# Design: ungoogled-chromium-windows approach. A full Chromium build does
+# not fit GitHub's 6-hour hosted-job limit, so the build is split into 16
+# chained jobs. Each job restores the previous job's checkpoint artifact,
+# compiles until an internal deadline, then uploads a fresh checkpoint for
+# the next job and deletes the old one. The job that finishes uploads the
+# final package instead; later stages are skipped.
+#
+# Read BUILD-WORKFLOW-NOTES.md (beside the chromium/ folder) before running.
+# Short version of the honest warnings:
+#   * UNTESTED draft. scripts/ci-stage.ps1 exists but has never run.
+#   * Cache method (free, no paid storage): the whole build tree is NEVER
+#     uploaded. Each stage restores the sccache compiler cache from
+#     actions/cache (separate free cache storage) via LUMO_CACHE_DIR, and
+#     the checkpoint artifact carries only a small manifest/cache capped
+#     at 240 MB, inside the 500 MB free artifact limit.
+#   * Runner disk is documented as 14 GB SSD; real Windows images have had
+#     far more free, but that is not a GitHub promise and can change.
+#   * No secrets are used. Only the built-in GITHUB_TOKEN, least privilege.
+#   * Manual trigger only. No push/PR trigger (public repo safety + cost).
+#   * Artifact only — this workflow never publishes a release.
+#   * Assumes this chromium/ folder is the repository root (that is where
+#     .github/workflows must live to be discovered). If the repo root is
+#     the parent folder instead, move .github/ there and fix paths.
+# ============================================================================
+name: Build Lumo Browser (Windows x64, staged)
+
+"on":
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Pinned ungoogled-chromium-windows tag (verify exact tag first, e.g. 159.0.8154.112-1.1)"
+        required: true
+        type: string
+      lumo_version:
+        description: "Lumo version label for the final artifact (e.g. 0.1.0-dev)"
+        required: true
+        default: "0.1.0-dev"
+        type: string
+      apply_lumo_patches:
+        description: "Apply Lumo patches (false = first prove unmodified upstream builds)"
+        required: true
+        default: false
+        type: boolean
+      stage_deadline_minutes:
+        description: "Compile deadline per stage, minutes from job start (280 leaves pack/upload headroom in the 360 limit)"
+        required: true
+        default: 280
+        type: number
+
+# Least privilege: read code, delete checkpoint artifacts. Nothing else.
+permissions:
+  contents: read
+  actions: write
+
+# One chain at a time; never cancel a running chain (a cancelled job can
+# lose the only checkpoint). A second dispatch queues instead.
+concurrency:
+  group: lumo-windows-x64-staged
+  cancel-in-progress: false
+
+env:
+  # Checkpoint/final directories the stage script must produce (see notes).
+  LUMO_CHECKPOINT_DIR: 'C:\lumo-checkpoint'
+  LUMO_FINAL_DIR: 'C:\lumo-final'
+  LUMO_RESTORE_DIR: 'C:\lumo-restore'
+  LUMO_CACHE_DIR: 'C:\lumo-cache'
+  PYTHONUTF8: "1"
+
+jobs:
+  build-1:
+    name: Stage 1 of 16
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      # Guard: free standard runners assume a PUBLIC repo. In a
+      # private repo the runner is smaller (2 CPU / 8 GB) and
+      # minutes/storage are billed — fail before burning hours.
+      - name: Guard — repository must be public
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = gh api "repos/${{ github.repository }}" | ConvertFrom-Json
+          if ($repo.private) { throw "Repo is private: free-runner assumptions do not hold. Stop." }
+          Write-Host "Public repo confirmed. Reminder: artifact storage may still be billed/blocked — see notes."
+
+      # Storage hygiene: delete stale checkpoints from earlier runs
+      # (retention-days: 1 should already expire them; this is the
+      # belt-and-braces sweep). Current run's artifacts are kept.
+      # Non-fatal: a cleanup failure must not kill the build, but
+      # it is logged loudly because storage quota can block uploads.
+      - name: Delete stale checkpoints from previous runs
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $cutoff = (Get-Date).ToUniversalTime().AddHours(-24)
+          $arts = gh api --paginate "repos/${{ github.repository }}/actions/artifacts?per_page=100" --jq ".artifacts[]" | ConvertFrom-Json
+          foreach ($a in $arts) {
+            if ($a.name -like "lumo-win-x64-stage-*" -and
+                $a.workflow_run.id -ne ${{ github.run_id }} -and
+                [datetime]$a.created_at -lt $cutoff) {
+              Write-Host "Deleting stale checkpoint $($a.name) (id $($a.id), $($a.size_in_bytes) bytes)"
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$($a.id)"
+            }
+          }
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 1
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 1 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-1
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+  build-2:
+    name: Stage 2 of 16
+    needs: build-1
+    if: needs.build-1.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 1
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-1
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 2
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 2 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-2
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 1 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-1.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-3:
+    name: Stage 3 of 16
+    needs: build-2
+    if: needs.build-2.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 2
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-2
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 3
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 3 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-3
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 2 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-2.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-4:
+    name: Stage 4 of 16
+    needs: build-3
+    if: needs.build-3.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 3
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-3
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 4
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 4 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-4
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 3 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-3.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-5:
+    name: Stage 5 of 16
+    needs: build-4
+    if: needs.build-4.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 4
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-4
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 5
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 5 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-5
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 4 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-4.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-6:
+    name: Stage 6 of 16
+    needs: build-5
+    if: needs.build-5.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 5
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-5
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 6
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 6 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-6
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 5 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-5.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-7:
+    name: Stage 7 of 16
+    needs: build-6
+    if: needs.build-6.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 6
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-6
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 7
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 7 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-7
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 6 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-6.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-8:
+    name: Stage 8 of 16
+    needs: build-7
+    if: needs.build-7.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 7
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-7
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 8
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 8 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-8
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 7 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-7.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-9:
+    name: Stage 9 of 16
+    needs: build-8
+    if: needs.build-8.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 8
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-8
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 9
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 9 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-9
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 8 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-8.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-10:
+    name: Stage 10 of 16
+    needs: build-9
+    if: needs.build-9.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 9
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-9
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 10
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 10 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-10
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 9 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-9.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-11:
+    name: Stage 11 of 16
+    needs: build-10
+    if: needs.build-10.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 10
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-10
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 11
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 11 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-11
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 10 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-10.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-12:
+    name: Stage 12 of 16
+    needs: build-11
+    if: needs.build-11.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 11
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-11
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 12
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 12 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-12
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 11 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-11.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-13:
+    name: Stage 13 of 16
+    needs: build-12
+    if: needs.build-12.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 12
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-12
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 13
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 13 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-13
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 12 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-12.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-14:
+    name: Stage 14 of 16
+    needs: build-13
+    if: needs.build-13.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 13
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-13
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 14
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 14 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-14
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 13 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-13.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-15:
+    name: Stage 15 of 16
+    needs: build-14
+    if: needs.build-14.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 14
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-14
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 15
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 15 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-15
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 14 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-14.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+  build-16:
+    name: Stage 16 of 16
+    needs: build-15
+    if: needs.build-15.outputs.finished != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Checkout Lumo patch set (this repo)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Free compiler cache (actions/cache, not artifact storage):
+      # sccache lives in LUMO_CACHE_DIR and is restored/saved per stage.
+      - name: Restore sccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-
+            lumo-sccache-${{ inputs.upstream_tag }}-
+
+      - name: Restore checkpoint from stage 15
+        uses: actions/download-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-15
+          path: ${{ env.LUMO_RESTORE_DIR }}
+
+      # Stage script contract (docs/BUILD-WORKFLOW-NOTES.md): prepare toolchain checks,
+      # fetch/restore upstream tree, inject Lumo patches when asked,
+      # run upstream build.py --ci -j 3 until the deadline, detect
+      # completion, then leave EITHER a checkpoint tree in
+      # $env:LUMO_CHECKPOINT_DIR (finished=false) OR packaged files
+      # + SHA256SUMS.txt in $env:LUMO_FINAL_DIR (finished=true),
+      # writing finished=true/false to $env:GITHUB_OUTPUT.
+      - name: Build stage 16
+        id: stage
+        shell: pwsh
+        run: |
+          ./scripts/ci-stage.ps1 `
+            -Stage 16 `
+            -UpstreamTag "${{ inputs.upstream_tag }}" `
+            -LumoVersion "${{ inputs.lumo_version }}" `
+            -ApplyLumoPatches:$${{ inputs.apply_lumo_patches }} `
+            -DeadlineMinutes ${{ inputs.stage_deadline_minutes }}
+
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: steps.stage.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-16
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+          # Stage script packs with 7-Zip already; do not spend
+          # stage time re-compressing tens of GB.
+          compression-level: 0
+
+      - name: Upload final package (not a release)
+        if: steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+      # Storage cleanup: the previous checkpoint is only deleted
+      # AFTER this stage's replacement (or final package) uploaded
+      # successfully, so a failed upload never destroys the resume
+      # point. Non-fatal if it fails — the cleanup job retries —
+      # but every hour it lingers costs artifact storage.
+      - name: Delete stage 15 checkpoint
+        if: success()
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-15.outputs.checkpoint_id }}"
+          if ($id) {
+            Write-Host "Deleting previous checkpoint artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          }
+
+      # Ran out of stages: fail loudly. The stage-16 checkpoint
+      # stays for 1 day so a resume path can be designed from it;
+      # do not silently pretend the build finished.
+      - name: Fail if still not finished after 16 stages
+        if: steps.stage.outputs.finished != 'true'
+        shell: pwsh
+        run: |
+          throw "Build not finished after 16 stages. Checkpoint kept 1 day; see BUILD-WORKFLOW-NOTES.md resume section."
+
+  # Belt-and-braces storage sweep, ONLY after a stage reported finished.
+  # If the chain failed mid-way this job must not run: the last checkpoint
+  # is the resume point for "re-run failed jobs".
+  cleanup:
+    name: Delete leftover checkpoints
+    needs: [build-1, build-2, build-3, build-4, build-5, build-6, build-7, build-8, build-9, build-10, build-11, build-12, build-13, build-14, build-15, build-16]
+    if: always() && contains(needs.*.outputs.finished, 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Delete this run's stage checkpoints (final package is kept)
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("lumo-win-x64-stage-${{ github.run_id }}-")) | .id' \
+          | while read -r id; do
+              echo "Deleting leftover checkpoint artifact $id"
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+            done
