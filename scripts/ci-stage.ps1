@@ -231,8 +231,9 @@ function Reset-Dir([string]$Path) {
 
 function Get-DirSizeMB([string]$Path) {
     if (-not (Test-Path $Path)) { return 0 }
-    $sum = (Get-ChildItem $Path -Recurse -File -ErrorAction SilentlyContinue |
-        Measure-Object -Property Length -Sum).Sum
+    $files = @(Get-ChildItem $Path -Recurse -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return 0 }
+    $sum = ($files | Measure-Object -Property Length -Sum).Sum
     if (-not $sum) { return 0 }
     return [math]::Round($sum / 1MB, 1)
 }
