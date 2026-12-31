@@ -1,0 +1,779 @@
+<#
+.SYNOPSIS
+  Lumo Browser - one stage of the staged Windows x64 build.
+  Called by .github/workflows/build-windows-staged.yml (16 chained jobs).
+  Contract: docs/BUILD-WORKFLOW-NOTES.md section 3.
+
+.DESCRIPTION
+  FREE-CACHE DESIGN (slow on purpose, no paid storage, no card):
+  A full Chromium build tree checkpoint is 10-20 GB. GitHub Free includes
+  only 500 MB of artifact storage, so this script NEVER packs the tree.
+  The checkpoint artifact contains only:
+      checkpoint.7z   (manifest + compiler-cache files + build log tail)
+      manifest.json   (same manifest, readable without unpacking)
+      SHA256SUMS.txt  (hash of checkpoint.7z, verified on restore)
+  Total checkpoint size is hard-capped by -CheckpointBudgetMB (default
+  240 MB) so that even the brief overlap of old + new checkpoint during
+  delete-after-replace stays under the 500 MB free limit, with headroom
+  left for the final package artifact.
+
+  Resume therefore works like this, every stage:
+    1. Restore the small checkpoint (compiler cache) from the artifact.
+    2. Clone ungoogled-chromium-windows fresh at the pinned tag.
+    3. Inject Lumo patches (only when -ApplyLumoPatches) and the
+       compiler-cache wrapper (cc_wrapper) into upstream's patch series /
+       flags file, so they apply after upstream patches, before GN.
+    4. Run upstream build.py --ci -j 3 until the stage deadline.
+       Source download + patching repeat every stage (that is the slow
+       part); compilation of unchanged files should hit the restored
+       compiler cache instead of recompiling.
+    5. Deadline reached  -> pack a fresh small checkpoint, finished=false.
+       Build exited 0    -> package.py, copy zip (+ NSIS installer if it
+                            exists) + SHA256SUMS.txt to the final dir,
+                            finished=true.
+       Real compile error-> fail the job, pack NOTHING. The previous
+                            checkpoint stays the resume point.
+
+  Honest limits of this design:
+    * A 240 MB compiler cache is tiny next to Chromium. Cache eviction
+      may make progress per stage small, and it is NOT proven that the
+      build ever reaches the final link this way. This is the price of
+      "completely free": the alternative (tens of GB of artifacts) needs
+      paid storage or gets blocked at the 500 MB quota.
+    * If the workflow ever adds an actions/cache step (separate free
+      cache storage, ~10 GB per repo - verify current GitHub terms) and
+      points LUMO_CACHE_DIR at it, this script uses that directory for
+      the compiler cache and the checkpoint artifact shrinks to the
+      manifest only. No script change needed; workflow change only.
+    * NEVER RUN. Upstream build.py --ci exit-code/deadline semantics,
+      patch-series and flags.gn locations, and package.py arguments at
+      the pinned tag are UNVERIFIED (BUILD-WORKFLOW-NOTES.md section 7).
+      Every such assumption is marked UNVERIFIED below and fails loudly
+      instead of silently pretending.
+
+  No secrets are read. Artifact deletion is the workflow's job
+  (delete-after-replace + retention 1 day + cleanup job); this script
+  only prunes what goes INTO the checkpoint and deletes local copies.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateRange(1, 16)]
+    [int]$Stage,
+
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
+    [string]$UpstreamTag,
+
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
+    [string]$LumoVersion,
+
+    [switch]$ApplyLumoPatches,
+
+    [Parameter(Mandatory = $true)]
+    [ValidateRange(10, 340)]
+    [double]$DeadlineMinutes,
+
+    # Hard cap for the whole checkpoint artifact. Default keeps
+    # old+new overlap (2 x 240 MB) under the 500 MB free limit.
+    [ValidateRange(20, 450)]
+    [int]$CheckpointBudgetMB = 240,
+
+    # Uncompressed compiler-cache cap inside the checkpoint.
+    [ValidateRange(10, 440)]
+    [int]$CompilerCacheSizeMB = 190,
+
+    [ValidateRange(1, 8)]
+    [int]$Jobs = 3,
+
+    # Fail fast below this much free disk on the work drive.
+    [ValidateRange(10, 200)]
+    [int]$MinFreeDiskGB = 40,
+
+    # Short fixed path: build trees embed absolute paths, and long
+    # paths break Chromium tooling. Same path every stage.
+    [string]$WorkRoot = 'C:\lumo'
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$script:StageStart = Get-Date
+$script:RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$script:UpstreamUrl = 'https://github.com/ungoogled-software/ungoogled-chromium-windows.git'
+$script:UpstreamDir = Join-Path $WorkRoot 'upstream'
+$script:LogDir = Join-Path $WorkRoot 'logs'
+$script:BuildLog = Join-Path $script:LogDir "build-stage-$Stage.log"
+
+# Directories the workflow owns (env contract). Fall back to local
+# defaults only so the script can be dry-checked outside Actions.
+$script:CheckpointDir = $env:LUMO_CHECKPOINT_DIR
+if (-not $script:CheckpointDir) { $script:CheckpointDir = Join-Path $WorkRoot 'checkpoint-out' }
+$script:FinalDir = $env:LUMO_FINAL_DIR
+if (-not $script:FinalDir) { $script:FinalDir = Join-Path $WorkRoot 'final-out' }
+$script:RestoreDir = $env:LUMO_RESTORE_DIR
+if (-not $script:RestoreDir) { $script:RestoreDir = Join-Path $WorkRoot 'restore-in' }
+
+# Compiler cache: LUMO_CACHE_DIR (e.g. an actions/cache path) wins;
+# otherwise it lives in the work root and travels in the checkpoint.
+$script:ExternalCacheDir = $env:LUMO_CACHE_DIR
+if ($script:ExternalCacheDir) {
+    $script:CacheDir = $script:ExternalCacheDir
+} else {
+    $script:CacheDir = Join-Path $WorkRoot 'compiler-cache'
+}
+$script:CacheTool = $null   # 'sccache', 'ccache', or $null (no resume cache)
+
+# UNVERIFIED: if upstream build.py --ci stops itself at some internal
+# limit, its exit code / log wording at the pinned tag is unknown.
+# A non-zero exit whose log tail matches one of these is treated as
+# "deadline, checkpoint progress"; anything else is a real error.
+$script:CiTimeoutLogPatterns = @(
+    'timed out', 'timeout', 'deadline', 'time limit', 'ci mode.*stop'
+)
+
+function Write-Step([string]$Message) {
+    $elapsed = [math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)
+    Write-Host ""
+    Write-Host "=== [stage $Stage, +$elapsed min] $Message"
+}
+function Write-Warn([string]$Message) { Write-Host "WARNING: $Message" }
+
+function ConvertTo-QuotedArg([string]$Arg) {
+    if ($Arg -match '[\s"]') { return '"' + ($Arg -replace '"', '\"') + '"' }
+    return $Arg
+}
+
+# Run a native command, stream its output to a log file (stderr of git /
+# 7-Zip is progress, not PowerShell errors), echo the log, return exit code.
+function Invoke-Logged {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$WorkingDirectory = $script:RepoRoot,
+        [string]$LogFile = $null
+    )
+    if (-not $LogFile) {
+        $LogFile = Join-Path $script:LogDir ("cmd-" + [guid]::NewGuid().ToString('N') + '.log')
+    }
+    $errFile = "$LogFile.err"
+    $argString = ($ArgumentList | ForEach-Object { ConvertTo-QuotedArg $_ }) -join ' '
+    Write-Host "> $FilePath $argString"
+    $proc = Start-Process -FilePath $FilePath -ArgumentList $argString `
+        -WorkingDirectory $WorkingDirectory -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $LogFile -RedirectStandardError $errFile
+    foreach ($f in @($LogFile, $errFile)) {
+        if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
+            Get-Content $f | ForEach-Object { Write-Host $_ }
+        }
+    }
+    return $proc.ExitCode
+}
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$WorkingDirectory = $script:RepoRoot,
+        [int[]]$OkExitCodes = @(0),
+        [string]$What = $FilePath
+    )
+    $code = Invoke-Logged -FilePath $FilePath -ArgumentList $ArgumentList `
+        -WorkingDirectory $WorkingDirectory
+    if ($OkExitCodes -notcontains $code) {
+        throw "$What failed with exit code $code (see log above)."
+    }
+    return $code
+}
+
+# Only ever delete inside the work root or the workflow-owned dirs.
+function Assert-SafeToDelete([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $allowed = @($WorkRoot, $script:CheckpointDir, $script:FinalDir, $script:RestoreDir)
+    foreach ($root in $allowed) {
+        $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+        if ($full -eq $rootFull -or $full.StartsWith($rootFull + '\')) { return }
+    }
+    throw "Refusing to delete path outside allowed roots: $full"
+}
+function Remove-SafeDir([string]$Path) {
+    if (Test-Path $Path) {
+        Assert-SafeToDelete $Path
+        Remove-Item $Path -Recurse -Force
+    }
+}
+function Reset-Dir([string]$Path) {
+    Remove-SafeDir $Path
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+}
+
+function Get-DirSizeMB([string]$Path) {
+    if (-not (Test-Path $Path)) { return 0 }
+    $sum = (Get-ChildItem $Path -Recurse -File -ErrorAction SilentlyContinue |
+        Measure-Object -Property Length -Sum).Sum
+    if (-not $sum) { return 0 }
+    return [math]::Round($sum / 1MB, 1)
+}
+
+function Find-Tool([string]$Name, [string[]]$ExtraPaths = @()) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($p in $ExtraPaths) { if (Test-Path $p) { return $p } }
+    return $null
+}
+
+function Test-Toolchain {
+    Write-Step 'Toolchain and machine checks (fail in minute 2, not hour 5)'
+
+    $drive = Get-PSDrive -Name ([System.IO.Path]::GetPathRoot($WorkRoot).TrimEnd(':\'))
+    $freeGB = [math]::Round($drive.Free / 1GB, 1)
+    $ramGB = $null
+    try {
+        $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+    } catch { Write-Warn "Could not read RAM size: $($_.Exception.Message)" }
+    Write-Host "Free disk on $($drive.Name): $freeGB GB | RAM: $ramGB GB | CPUs: $env:NUMBER_OF_PROCESSORS"
+    if ($freeGB -lt $MinFreeDiskGB) {
+        throw "Only $freeGB GB free disk (need at least $MinFreeDiskGB GB). " +
+              'Runner disk may have shrunk to the documented 14 GB - see BUILD-WORKFLOW-NOTES.md section 5.'
+    }
+
+    $script:Python = Find-Tool 'python'
+    if (-not $script:Python) { $script:Python = Find-Tool 'python3' }
+    if (-not $script:Python) { throw 'Python not found on PATH (workflow sets up 3.12).' }
+    Invoke-Checked $script:Python @('--version') -What 'python --version' | Out-Null
+
+    $script:Git = Find-Tool 'git'
+    if (-not $script:Git) { throw 'git not found on PATH.' }
+    Invoke-Checked $script:Git @('--version') -What 'git --version' | Out-Null
+    # Chromium trees need long paths (upstream requirement).
+    Invoke-Logged $script:Git @('config', '--global', 'core.longpaths', 'true') | Out-Null
+    try {
+        $lp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' `
+            -Name LongPathsEnabled -ErrorAction Stop).LongPathsEnabled
+        if ($lp -ne 1) {
+            Write-Warn 'Windows LongPathsEnabled is not 1; deep Chromium paths may fail.'
+        }
+    } catch { Write-Warn 'Could not check LongPathsEnabled registry value.' }
+
+    $script:SevenZip = Find-Tool '7z' @(
+        "$env:ProgramFiles\7-Zip\7z.exe",
+        "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+    )
+    if (-not $script:SevenZip) {
+        throw '7-Zip (7z.exe) not found. It is expected on the windows-2025 image; ' +
+              'if the image dropped it, the workflow must install it before this script.'
+    }
+    Write-Host "7-Zip: $script:SevenZip"
+
+    # Visual Studio + Windows SDK: report versions, fail if absent.
+    # UNVERIFIED: whether windows-2025 carries the VS/SDK versions the
+    # pinned upstream requires; upstream prepare installs the SDK itself.
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vs = & $vswhere -latest -products * -property installationVersion
+        Write-Host "Visual Studio version (vswhere): $vs"
+        if (-not $vs) { throw 'vswhere found no Visual Studio installation.' }
+    } else {
+        Write-Warn 'vswhere.exe not found; cannot verify Visual Studio. Build may fail later.'
+    }
+    $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+    if (Test-Path $sdkRoot) {
+        $sdks = (Get-ChildItem $sdkRoot -Directory | ForEach-Object Name) -join ', '
+        Write-Host "Windows SDKs installed: $sdks"
+    } else {
+        Write-Warn "No Windows SDK under $sdkRoot (upstream prepare may install one)."
+    }
+
+    # Compiler cache tool. sccache supports MSVC; ccache on Windows/MSVC
+    # is weak. Neither is installed by this script (no unverified
+    # downloads); if both are missing the build still runs but every
+    # stage restarts compilation from zero - say so loudly.
+    if (Find-Tool 'sccache') { $script:CacheTool = 'sccache' }
+    elseif (Find-Tool 'ccache') {
+        $script:CacheTool = 'ccache'
+        Write-Warn 'Only ccache found; MSVC support is limited, cache hits may be near zero.'
+    } else {
+        Write-Warn 'No sccache/ccache on PATH: checkpoint will carry no compiler cache, ' +
+                   'so each stage recompiles from scratch. Add sccache to the workflow ' +
+                   'image/setup before expecting real progress across stages.'
+    }
+    Write-Host "Compiler cache tool: $($script:CacheTool)"
+    Write-Host "Cache dir: $script:CacheDir (external/actions-cache: $([bool]$script:ExternalCacheDir))"
+}
+
+function Restore-Checkpoint {
+    if ($Stage -eq 1) {
+        Write-Step 'Stage 1: no checkpoint to restore'
+        return
+    }
+    Write-Step "Restoring checkpoint from $script:RestoreDir"
+    $archive = Join-Path $script:RestoreDir 'checkpoint.7z'
+    if (-not (Test-Path $archive)) {
+        throw "Stage $Stage expected $archive from the previous stage artifact, but it is missing. " +
+              'Refusing to silently restart from zero.'
+    }
+    # Verify integrity before trusting the cache.
+    $sumsFile = Join-Path $script:RestoreDir 'SHA256SUMS.txt'
+    if (Test-Path $sumsFile) {
+        $expected = ((Get-Content $sumsFile -Raw) -split '\s+')[0].ToLower()
+        $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+        if ($expected -ne $actual) {
+            throw "Checkpoint hash mismatch (expected $expected, got $actual). Corrupt artifact; not resuming from it."
+        }
+        Write-Host 'Checkpoint SHA-256 verified.'
+    } else {
+        Write-Warn 'No SHA256SUMS.txt beside checkpoint; integrity unverified.'
+    }
+
+    $manifestPath = Join-Path $script:RestoreDir 'manifest.json'
+    if (Test-Path $manifestPath) {
+        $m = Get-Content $manifestPath -Raw | ConvertFrom-Json
+        Write-Host "Previous checkpoint: stage $($m.stage), tag $($m.upstreamTag), " +
+                   "patches=$($m.applyLumoPatches), created $($m.createdUtc)"
+        if ($m.upstreamTag -ne $UpstreamTag) {
+            throw "Checkpoint was built for upstream tag $($m.upstreamTag), this run asks $UpstreamTag. " +
+                  'Mixing tags invalidates the cache; start a fresh chain instead.'
+        }
+        if ([bool]$m.applyLumoPatches -ne [bool]$ApplyLumoPatches) {
+            throw 'Checkpoint patch setting differs from this run; start a fresh chain instead of mixing.'
+        }
+    }
+
+    $unpackDir = Join-Path $WorkRoot 'restore-unpack'
+    Reset-Dir $unpackDir
+    # 7-Zip exit 1 = warning (e.g. locked file), 2+ = fatal.
+    Invoke-Checked $script:SevenZip @('x', $archive, "-o$unpackDir", '-y') `
+        -OkExitCodes @(0, 1) -What '7z extract checkpoint' | Out-Null
+
+    $restoredCache = Join-Path $unpackDir 'compiler-cache'
+    if (Test-Path $restoredCache) {
+        if ($script:ExternalCacheDir) {
+            Write-Host 'External cache dir in use; ignoring cache inside checkpoint.'
+        } else {
+            Remove-SafeDir $script:CacheDir
+            Move-Item $restoredCache $script:CacheDir
+            Write-Host "Compiler cache restored: $(Get-DirSizeMB $script:CacheDir) MB"
+        }
+    } else {
+        Write-Warn 'Checkpoint carried no compiler cache (previous stage had no cache tool?).'
+    }
+    # A full-tree checkpoint is NOT produced by this script, but if one
+    # is ever supplied, honour the same-path rule instead of recloning.
+    $restoredTree = Join-Path $unpackDir 'upstream'
+    if (Test-Path (Join-Path $restoredTree 'build.py')) {
+        Remove-SafeDir $script:UpstreamDir
+        Move-Item $restoredTree $script:UpstreamDir
+        Write-Host "Full upstream tree restored to $script:UpstreamDir"
+    }
+    Remove-SafeDir $unpackDir
+    # Local copy no longer needed; freeing disk matters more than keeping it.
+    Remove-SafeDir $script:RestoreDir
+}
+
+function Get-Upstream {
+    if (Test-Path (Join-Path $script:UpstreamDir 'build.py')) {
+        Write-Step "Upstream tree already present at $script:UpstreamDir (restored)"
+        return
+    }
+    Write-Step "Cloning ungoogled-chromium-windows at pinned tag $UpstreamTag"
+    Remove-SafeDir $script:UpstreamDir
+    New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
+    # Shallow clone of the pinned tag only: smaller, faster, and the
+    # tag is the contract - never build a moving branch by accident.
+    Invoke-Checked $script:Git @(
+        'clone', '--branch', $UpstreamTag, '--depth', '1',
+        '--recurse-submodules', '--shallow-submodules',
+        $script:UpstreamUrl, $script:UpstreamDir
+    ) -What "git clone upstream tag $UpstreamTag" | Out-Null
+    if (-not (Test-Path (Join-Path $script:UpstreamDir 'build.py'))) {
+        throw "Clone finished but $script:UpstreamDir\build.py is missing. " +
+              'Upstream layout at this tag differs from the notes - stop and re-read upstream.'
+    }
+}
+
+# Find upstream's patch series / flags file. UNVERIFIED locations at
+# the pinned tag - search a short candidate list, never guess silently.
+function Find-UpstreamFile([string[]]$Candidates) {
+    foreach ($rel in $Candidates) {
+        $p = Join-Path $script:UpstreamDir $rel
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+function Inject-LumoPatches {
+    $marker = Join-Path $script:UpstreamDir '.lumo-injected.json'
+    if (Test-Path $marker) {
+        Write-Step 'Lumo injection already present in this tree; skipping'
+        return
+    }
+
+    $seriesFile = Find-UpstreamFile @('patches\series', 'series')
+    $flagsFile = Find-UpstreamFile @('flags.gn', 'patches\flags.gn', 'args.gn')
+
+    if ($ApplyLumoPatches) {
+        Write-Step 'Injecting Lumo patches after upstream patches (via upstream series)'
+        if (-not $seriesFile) {
+            throw 'ApplyLumoPatches is on but no upstream patches/series file was found. ' +
+                  'Patch injection point is UNVERIFIED at this tag (notes section 3.3); ' +
+                  'refusing to build an unpatched browser and call it Lumo.'
+        }
+        $upstreamPatchesDir = Split-Path $seriesFile -Parent
+        $lumoSeries = Join-Path $script:RepoRoot 'patches\series'
+        if (-not (Test-Path $lumoSeries)) { throw "Lumo patch series missing: $lumoSeries" }
+        $patchNames = Get-Content $lumoSeries |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') }
+        if (-not $patchNames) { throw 'Lumo patches/series lists no patches.' }
+
+        $seriesLines = @(Get-Content $seriesFile)
+        foreach ($name in $patchNames) {
+            $src = Join-Path $script:RepoRoot "patches\$name"
+            if (-not (Test-Path $src)) { throw "Lumo patch listed in series but missing: $src" }
+            $destName = "lumo-$name"
+            Copy-Item $src (Join-Path $upstreamPatchesDir $destName) -Force
+            if ($seriesLines -notcontains $destName) {
+                if ((Get-Content $seriesFile -Raw) -notmatch "`n$") { Add-Content $seriesFile '' }
+                Add-Content $seriesFile $destName
+                Write-Host "  series += $destName"
+            }
+        }
+        Write-Warn 'Lumo patches have never been applied to a real Chromium tree; ' +
+                   'a context mismatch will fail inside build.py patching - that is expected ' +
+                   'first-run learning, fix the patch, re-run failed jobs.'
+    } else {
+        Write-Step 'ApplyLumoPatches off: proving unmodified upstream builds first'
+    }
+
+    # GN args: merge Lumo args.gn into upstream flags (never replace),
+    # and add cc_wrapper so compilation uses the restored cache.
+    # UNVERIFIED: that build.py reads this flags file unchanged.
+    $extraArgs = @()
+    if ($script:CacheTool) { $extraArgs += "cc_wrapper = `"$script:CacheTool`"" }
+    if ($ApplyLumoPatches) {
+        $lumoArgs = Join-Path $script:RepoRoot 'patches\args.gn'
+        if (Test-Path $lumoArgs) {
+            $extraArgs += Get-Content $lumoArgs |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -match '^[A-Za-z_][A-Za-z0-9_]*\s*=' }
+        }
+    }
+    if ($extraArgs.Count -gt 0) {
+        if (-not $flagsFile) {
+            if ($ApplyLumoPatches) {
+                throw 'No upstream flags.gn/args.gn found to merge Lumo GN args into. ' +
+                      'UNVERIFIED at this tag; stopping instead of building with wrong args.'
+            }
+            Write-Warn 'No upstream flags file found; cc_wrapper not injected, ' +
+                       'so the compiler cache will not be used this stage.'
+        } else {
+            $existing = Get-Content $flagsFile -Raw
+            $added = @()
+            foreach ($line in $extraArgs) {
+                $key = ($line -split '=')[0].Trim()
+                if ($existing -match "(?m)^\s*$([regex]::Escape($key))\s*=") {
+                    Write-Warn "GN arg '$key' already set upstream; keeping upstream value, skipping Lumo line: $line"
+                } else {
+                    $added += $line
+                }
+            }
+            if ($added.Count -gt 0) {
+                Add-Content $flagsFile ''
+                Add-Content $flagsFile '# --- Lumo Browser additions (ci-stage.ps1) ---'
+                $added | ForEach-Object { Add-Content $flagsFile $_; Write-Host "  flags += $_" }
+            }
+        }
+    }
+
+    # Branding script needs a real Chromium src tree + brand icons,
+    # neither of which exists before build.py downloads sources (and
+    # brand/ is not in this repo yet). The 0001 BRANDING patch covers
+    # the name; icons remain a known gap, reported not hidden.
+    $brandDir = Join-Path $script:RepoRoot 'brand'
+    if ($ApplyLumoPatches -and -not (Test-Path $brandDir)) {
+        Write-Warn 'brand/ icons not in repo: apply-branding.py skipped; ' +
+                   'build will carry upstream icons until brand assets land.'
+    }
+
+    @{
+        stage = $Stage; upstreamTag = $UpstreamTag
+        applyLumoPatches = [bool]$ApplyLumoPatches
+        cacheTool = $script:CacheTool
+        injectedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    } | ConvertTo-Json | Set-Content $marker -Encoding utf8
+}
+
+function Start-CacheServer {
+    if ($script:CacheTool -ne 'sccache') { return }
+    New-Item -ItemType Directory -Path $script:CacheDir -Force | Out-Null
+    $env:SCCACHE_DIR = $script:CacheDir
+    $env:SCCACHE_CACHE_SIZE = "${CompilerCacheSizeMB}M"
+    $env:SCCACHE_IDLE_TIMEOUT = '0'
+    Invoke-Logged 'sccache' @('--start-server') | Out-Null
+}
+function Stop-CacheServer {
+    if ($script:CacheTool -eq 'sccache') {
+        Invoke-Logged 'sccache' @('--show-stats') | Out-Null
+        Invoke-Logged 'sccache' @('--stop-server') | Out-Null
+    } elseif ($script:CacheTool -eq 'ccache') {
+        $env:CCACHE_DIR = $script:CacheDir
+        $env:CCACHE_MAXSIZE = "${CompilerCacheSizeMB}M"
+        Invoke-Logged 'ccache' @('--show-stats') | Out-Null
+    }
+}
+
+# Run upstream build.py --ci until it exits or the stage deadline hits.
+# Returns @{ Finished; DeadlineHit; ExitCode; NinjaProgress }.
+# A real compile error throws: it must fail the job, never be
+# checkpointed as "progress" (notes section 3.5).
+function Invoke-Build {
+    $deadline = $script:StageStart.AddMinutes($DeadlineMinutes)
+    $remaining = [math]::Round(($deadline - (Get-Date)).TotalMinutes, 1)
+    Write-Step "Running upstream build.py --ci -j $Jobs (deadline in $remaining min)"
+    if ($remaining -le 0) {
+        Write-Warn 'Deadline already passed before compile started (clone/restore ate the stage).'
+        return @{ Finished = $false; DeadlineHit = $true; ExitCode = $null; NinjaProgress = $null }
+    }
+    # Never install depot_tools: upstream forbids it (notes section 3.4).
+
+    $errLog = "$script:BuildLog.err"
+    $argString = "build.py --ci -j $Jobs"
+    Write-Host "> $script:Python $argString   (cwd: $script:UpstreamDir)"
+    $proc = Start-Process -FilePath $script:Python -ArgumentList $argString `
+        -WorkingDirectory $script:UpstreamDir -NoNewWindow -PassThru `
+        -RedirectStandardOutput $script:BuildLog -RedirectStandardError $errLog
+
+    $deadlineHit = $false
+    while (-not $proc.HasExited) {
+        if ((Get-Date) -ge $deadline) {
+            $deadlineHit = $true
+            Write-Warn "Stage deadline reached; stopping build process tree (pid $($proc.Id)). " +
+                       'Ninja resumes from completed objects / compiler cache next stage.'
+            # Kill the whole tree (ninja + cl.exe children), not just python.
+            & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+            $proc.WaitForExit(30000) | Out-Null
+            break
+        }
+        Start-Sleep -Seconds 20
+    }
+    $exitCode = $null
+    if ($proc.HasExited) { $exitCode = $proc.ExitCode }
+
+    # Show the log tail and last ninja progress line [done/total].
+    $tail = @()
+    foreach ($f in @($script:BuildLog, $errLog)) {
+        if (Test-Path $f) { $tail += Get-Content $f -Tail 200 }
+    }
+    $tail | Select-Object -Last 60 | ForEach-Object { Write-Host $_ }
+    $progress = $tail | Where-Object { $_ -match '\[\d+/\d+\]' } | Select-Object -Last 1
+    if ($progress) { Write-Host "Last build progress: $progress" }
+
+    if ($deadlineHit) {
+        return @{ Finished = $false; DeadlineHit = $true; ExitCode = $exitCode; NinjaProgress = $progress }
+    }
+    if ($exitCode -eq 0) {
+        # UNVERIFIED: exit 0 = finished is upstream stage-action behaviour
+        # per the notes; package step below double-checks real output.
+        return @{ Finished = $true; DeadlineHit = $false; ExitCode = 0; NinjaProgress = $progress }
+    }
+    $tailText = ($tail -join "`n").ToLower()
+    foreach ($pattern in $script:CiTimeoutLogPatterns) {
+        if ($tailText -match $pattern) {
+            Write-Warn "build.py exited $exitCode but log matches CI-timeout pattern '$pattern'; " +
+                       'treating as deadline stop and checkpointing progress. UNVERIFIED semantics.'
+            return @{ Finished = $false; DeadlineHit = $true; ExitCode = $exitCode; NinjaProgress = $progress }
+        }
+    }
+    throw "build.py failed with exit code $exitCode before the deadline. " +
+          'This is treated as a real compile/patch error: job fails, no checkpoint packed, ' +
+          'previous checkpoint remains the resume point. See log tail above.'
+}
+
+function New-Manifest([hashtable]$Build) {
+    return [ordered]@{
+        schema            = 1
+        stage             = $Stage
+        upstreamTag       = $UpstreamTag
+        lumoVersion       = $LumoVersion
+        applyLumoPatches  = [bool]$ApplyLumoPatches
+        finished          = [bool]$Build.Finished
+        deadlineHit       = [bool]$Build.DeadlineHit
+        buildExitCode     = $Build.ExitCode
+        ninjaProgress     = $Build.NinjaProgress
+        cacheTool         = $script:CacheTool
+        cacheSizeMB       = Get-DirSizeMB $script:CacheDir
+        checkpointBudgetMB = $CheckpointBudgetMB
+        externalCacheDir  = [bool]$script:ExternalCacheDir
+        createdUtc        = (Get-Date).ToUniversalTime().ToString('o')
+        elapsedMinutes    = [math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)
+    }
+}
+
+# Delete oldest cache files until the cache dir fits the cap.
+# The cache is disposable by design; losing old entries only costs
+# recompiles, never correctness.
+function Limit-CacheSize([int]$CapMB) {
+    if (-not (Test-Path $script:CacheDir)) { return }
+    $sizeMB = Get-DirSizeMB $script:CacheDir
+    if ($sizeMB -le $CapMB) { return }
+    Write-Host "Pruning compiler cache $sizeMB MB -> $CapMB MB cap (oldest first)"
+    $files = Get-ChildItem $script:CacheDir -Recurse -File |
+        Sort-Object LastWriteTime
+    $remainingMB = $sizeMB
+    foreach ($f in $files) {
+        if ($remainingMB -le $CapMB) { break }
+        $remainingMB -= $f.Length / 1MB
+        Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Cache after prune: $(Get-DirSizeMB $script:CacheDir) MB"
+}
+
+function Save-Checkpoint([hashtable]$Build) {
+    Write-Step "Packing small checkpoint (budget $CheckpointBudgetMB MB, free-tier safe)"
+    Reset-Dir $script:CheckpointDir
+
+    $stageDir = Join-Path $WorkRoot 'checkpoint-stage'
+    Reset-Dir $stageDir
+    $manifest = New-Manifest $Build
+    $manifest | ConvertTo-Json | Set-Content (Join-Path $stageDir 'manifest.json') -Encoding utf8
+    foreach ($f in @($script:BuildLog, "$script:BuildLog.err")) {
+        if (Test-Path $f) {
+            Get-Content $f -Tail 500 |
+                Set-Content (Join-Path $stageDir ("build-tail-" + (Split-Path $f -Leaf))) -Encoding utf8
+        }
+    }
+
+    $archive = Join-Path $script:CheckpointDir 'checkpoint.7z'
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        # Refresh staged cache copy each attempt (pruning shrinks it).
+        $stagedCache = Join-Path $stageDir 'compiler-cache'
+        Remove-SafeDir $stagedCache
+        if (-not $script:ExternalCacheDir -and $script:CacheTool -and (Test-Path $script:CacheDir)) {
+            Limit-CacheSize $CompilerCacheSizeMB
+            Copy-Item $script:CacheDir $stagedCache -Recurse
+        }
+        if (Test-Path $archive) { Remove-Item $archive -Force }
+        # sccache files are already compressed; -mx=5 balances size/time.
+        Invoke-Checked $script:SevenZip @(
+            'a', '-t7z', '-mx=5', '-mmt=on', $archive, "$stageDir\*"
+        ) -OkExitCodes @(0, 1) -What '7z pack checkpoint' | Out-Null
+
+        $totalMB = Get-DirSizeMB $script:CheckpointDir
+        Write-Host "Checkpoint size: $totalMB MB (budget $CheckpointBudgetMB MB, attempt $attempt)"
+        if ($totalMB -le $CheckpointBudgetMB) { break }
+        if ($attempt -ge 3 -or -not (Test-Path $script:CacheDir)) {
+            throw "Checkpoint is $totalMB MB, over the $CheckpointBudgetMB MB free-tier budget, " +
+                  'and pruning could not shrink it. Not uploading an over-budget artifact ' +
+                  '(it would be blocked or billed). Raise -CheckpointBudgetMB only with eyes open.'
+        }
+        # Shrink cache by a third and repack.
+        $newCap = [int]([math]::Max(10, (Get-DirSizeMB $script:CacheDir) * 0.66))
+        Limit-CacheSize $newCap
+    }
+
+    $manifest | ConvertTo-Json |
+        Set-Content (Join-Path $script:CheckpointDir 'manifest.json') -Encoding utf8
+    $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+    "$hash  checkpoint.7z" |
+        Set-Content (Join-Path $script:CheckpointDir 'SHA256SUMS.txt') -Encoding ascii
+    Remove-SafeDir $stageDir
+    Write-Host "Checkpoint ready in $script:CheckpointDir " +
+               "($(Get-DirSizeMB $script:CheckpointDir) MB). Workflow uploads it, " +
+               'then deletes the previous checkpoint (delete-after-replace).'
+}
+
+function Save-FinalPackage([hashtable]$Build) {
+    Write-Step 'Build finished: packaging final artifact (not a release)'
+    Reset-Dir $script:FinalDir
+
+    $packagePy = Join-Path $script:UpstreamDir 'package.py'
+    if (Test-Path $packagePy) {
+        # UNVERIFIED: package.py arguments at the pinned tag.
+        Invoke-Checked $script:Python @('package.py') `
+            -WorkingDirectory $script:UpstreamDir -What 'upstream package.py' | Out-Null
+    } else {
+        Write-Warn 'No package.py in upstream tree; looking for build output directly.'
+    }
+
+    # Collect produced packages: zips/installers in upstream root or out dirs.
+    $candidates = @()
+    $searchRoots = @($script:UpstreamDir) +
+        @(Get-ChildItem $script:UpstreamDir -Directory -Filter 'out*' -ErrorAction SilentlyContinue |
+            ForEach-Object FullName)
+    foreach ($root in $searchRoots) {
+        $candidates += Get-ChildItem $root -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in @('.zip', '.7z', '.exe') -and $_.Length -gt 1MB }
+    }
+    $candidates = @($candidates | Sort-Object Length -Descending)
+    if ($candidates.Count -eq 0) {
+        throw 'build.py reported success but no package (.zip/.7z/.exe > 1 MB) was found. ' +
+              'Packaging layout is UNVERIFIED at this tag; failing loudly instead of ' +
+              'uploading an empty "final" artifact. Previous checkpoint is still the resume point.'
+    }
+    foreach ($c in $candidates) {
+        Copy-Item $c.FullName (Join-Path $script:FinalDir $c.Name)
+        Write-Host "Final package file: $($c.Name) ($([math]::Round($c.Length / 1MB, 1)) MB)"
+    }
+
+    # NSIS installer only if the real script exists. lumo-stub.nsi is
+    # deliberately NOT built here: the stub needs a published release
+    # URL + hash, which cannot exist before a release decision.
+    $nsi = Join-Path $script:RepoRoot 'installer\lumo.nsi'
+    $makensis = Find-Tool 'makensis' @("${env:ProgramFiles(x86)}\NSIS\makensis.exe")
+    if ((Test-Path $nsi) -and $makensis) {
+        Invoke-Checked $makensis @("/DVERSION=$LumoVersion", $nsi) -What 'makensis lumo.nsi' | Out-Null
+        Get-ChildItem $script:RepoRoot -Filter '*.exe' -File |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $script:FinalDir $_.Name) }
+    } else {
+        Write-Warn 'installer/lumo.nsi or makensis missing: final artifact is the upstream ' +
+                   'package only, no Lumo installer yet (known gap, notes section 3.7).'
+    }
+
+    (New-Manifest $Build) | ConvertTo-Json |
+        Set-Content (Join-Path $script:FinalDir 'manifest.json') -Encoding utf8
+    $sumLines = Get-ChildItem $script:FinalDir -File |
+        Where-Object Name -ne 'SHA256SUMS.txt' |
+        ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+        }
+    $sumLines | Set-Content (Join-Path $script:FinalDir 'SHA256SUMS.txt') -Encoding ascii
+    Write-Host "Final package ready in $script:FinalDir ($(Get-DirSizeMB $script:FinalDir) MB). " +
+               'Artifact only - releasing stays a human decision.'
+}
+
+function Set-FinishedOutput([bool]$Finished) {
+    $value = $Finished.ToString().ToLower()
+    if ($env:GITHUB_OUTPUT) {
+        Add-Content $env:GITHUB_OUTPUT "finished=$value"
+    }
+    Write-Host "finished=$value"
+}
+
+# ---------------------------------------------------------------- main
+Write-Host "Lumo Browser staged build - stage $Stage/16, upstream $UpstreamTag, " +
+           "version $LumoVersion, patches=$([bool]$ApplyLumoPatches), deadline $DeadlineMinutes min"
+Write-Host 'Free-cache mode: checkpoint is a small compiler-cache artifact, never the build tree.'
+
+New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
+Test-Toolchain
+Restore-Checkpoint
+Get-Upstream
+Inject-LumoPatches
+Start-CacheServer
+try {
+    $build = Invoke-Build
+} finally {
+    Stop-CacheServer
+}
+
+if ($build.Finished) {
+    Save-FinalPackage $build
+    Set-FinishedOutput $true
+} else {
+    Save-Checkpoint $build
+    Set-FinishedOutput $false
+}
+Write-Step "Stage $Stage done in $([math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)) min"
