@@ -1,0 +1,16 @@
+# Lumo native window design — DRAFT, NOT in series, NOT compile-tested.
+# Basis: 257-screen Stitch design (2026-12-31).
+# Screens: 102 fully rounded magnification tabs (active big, neighbours
+# gradually smaller, NO close cross), 103/144/145/146 hover delete +
+# memory popups, 118/126 Brave-style three-dot menu with submenus,
+# 180-185 basic video player (play/pause, timeline, fullscreen,
+# three-dot with download, double-click sides seek -/+10s),
+# 204-209 Whisper speech-to-text as default, on-device.
+# Chromium areas (verify at pinned tag before writing real hunks):
+#   chrome/browser/ui/views/tabs/tab_strip.cc, tab.cc (magnification,
+#     hide close button, hover popups)
+#   chrome/browser/ui/views/frame/browser_view.cc (main window chrome)
+#   chrome/browser/ui/toolbar/app_menu_model.cc (three-dot menu)
+#   third_party/blink/renderer/modules/media_controls (basic player)
+# Writing unverified C++ hunks here would break the build; this file is
+# the spec until the pinned source tree is available to diff against.

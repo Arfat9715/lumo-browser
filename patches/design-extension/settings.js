@@ -1,0 +1,1 @@
+const p=document.getElementById('provider');chrome.storage.local.get({provider:''}).then(v=>p.value=v.provider);document.getElementById('save').onclick=()=>chrome.storage.local.set({provider:p.value});

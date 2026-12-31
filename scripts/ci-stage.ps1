@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Lumo Browser - one stage of the staged Windows x64 build.
-  Called by .github/workflows/build-windows-staged.yml (16 chained jobs).
+  Called by .github/workflows/build-windows-staged.yml (6 chained jobs).
   Contract: docs/BUILD-WORKFLOW-NOTES.md section 3.
 
 .DESCRIPTION
@@ -58,7 +58,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateRange(1, 16)]
+    [ValidateRange(1, 6)]
     [int]$Stage,
 
     [Parameter(Mandatory = $true)]
@@ -139,6 +139,9 @@ function Write-Step([string]$Message) {
     Write-Host "=== [stage $Stage, +$elapsed min] $Message"
 }
 function Write-Warn([string]$Message) { Write-Host "WARNING: $Message" }
+function Invoke-DownloadRetry([string]$Uri,[string]$OutFile){
+  for($i=1;$i -le 3;$i++){ try{ Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 300; return }catch{ Write-Warn "Download attempt $i failed: $($_.Exception.Message)"; if($i -eq 3){throw}; Start-Sleep -Seconds (10*$i) } }
+}
 
 function ConvertTo-QuotedArg([string]$Arg) {
     if ($Arg -match '[\s"]') { return '"' + ($Arg -replace '"', '\"') + '"' }
@@ -304,7 +307,7 @@ function Test-Toolchain {
     if (-not (Test-Path "$sdkRoot\10.0.28000.0")) {
         Write-Step 'Installing Windows SDK 10.0.28000.0 (upstream prepare step)'
         $sdkInstaller = "$env:TEMP\winsdksetup.exe"
-        Invoke-WebRequest -Uri 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $sdkInstaller
+        Invoke-DownloadRetry -Uri 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $sdkInstaller
         $sdkFeatures = '/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86 OptionId.DesktopCPPArm64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP OptionId.SigningTools /q /norestart /ceip off'
         $sdkProc = Start-Process -FilePath $sdkInstaller -ArgumentList $sdkFeatures -PassThru
         if (-not $sdkProc.WaitForExit(20 * 60000)) { try { $sdkProc.Kill() } catch { }; throw 'winsdksetup.exe timed out after 20 min.' }
@@ -320,7 +323,7 @@ function Test-Toolchain {
     if (Find-Tool 'sccache') { $script:CacheTool = 'sccache' }
     else {
         # No cache tool = every stage recompiles from zero and the
-        # 16-stage chain can never finish. Download the pinned sccache
+        # staged chain can never finish. Download the pinned sccache
         # release (mozilla/sccache) and put it on PATH for this stage.
         $sccacheVersion = 'v0.23.0'
         $sccacheZip = "sccache-$sccacheVersion-x86_64-pc-windows-msvc.zip"
@@ -328,7 +331,7 @@ function Test-Toolchain {
         Write-Step "Installing sccache $sccacheVersion (compiler cache across stages)"
         New-Item -ItemType Directory -Path $sccacheDir -Force | Out-Null
         $zipPath = Join-Path $env:TEMP $sccacheZip
-        Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/$sccacheVersion/$sccacheZip" -OutFile $zipPath
+        Invoke-DownloadRetry -Uri "https://github.com/mozilla/sccache/releases/download/$sccacheVersion/$sccacheZip" -OutFile $zipPath
         Expand-Archive -Path $zipPath -DestinationPath $sccacheDir -Force
         $sccacheExe = Get-ChildItem $sccacheDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
         if (-not $sccacheExe) { throw "sccache.exe not found after extracting $sccacheZip" }
@@ -550,7 +553,7 @@ function Start-CacheServer {
     if ($script:CacheTool -ne 'sccache') { return }
     New-Item -ItemType Directory -Path $script:CacheDir -Force | Out-Null
     $env:SCCACHE_DIR = $script:CacheDir
-    $cacheSizeMB = if ($script:ExternalCacheDir) { 8000 } else { $CompilerCacheSizeMB }
+    $cacheSizeMB = if ($script:ExternalCacheDir) { 4000 } else { $CompilerCacheSizeMB }
     $env:SCCACHE_CACHE_SIZE = "${cacheSizeMB}M"
     $env:SCCACHE_IDLE_TIMEOUT = '0'
     # NEVER Start-Process -Wait here (Invoke-Logged): PowerShell -Wait
@@ -580,14 +583,20 @@ function Start-CacheServer {
     }
 }
 function Stop-CacheServer {
-    if ($script:CacheTool -eq 'sccache') {
-        Invoke-Logged 'sccache' @('--show-stats') | Out-Null
-        Invoke-Logged 'sccache' @('--stop-server') | Out-Null
-    } elseif ($script:CacheTool -eq 'ccache') {
-        $env:CCACHE_DIR = $script:CacheDir
-        $env:CCACHE_MAXSIZE = "${CompilerCacheSizeMB}M"
-        Invoke-Logged 'ccache' @('--show-stats') | Out-Null
-    }
+    # Stats must NEVER fail the build or emit pipeline output: output from
+    # a finally block is captured by the caller's assignment, which turned
+    # $build into an array and crashed on .Finished (run 52947984935,
+    # 4h40m of progress lost, no checkpoint).
+    try {
+        if ($script:CacheTool -eq 'sccache') {
+            Invoke-Logged 'sccache' @('--show-stats') | Out-Null
+            Invoke-Logged 'sccache' @('--stop-server') | Out-Null
+        } elseif ($script:CacheTool -eq 'ccache') {
+            $env:CCACHE_DIR = $script:CacheDir
+            $env:CCACHE_MAXSIZE = "${CompilerCacheSizeMB}M"
+            Invoke-Logged 'ccache' @('--show-stats') | Out-Null
+        }
+    } catch { Write-Warn "Cache stats/stop failed (ignored, checkpoint continues): $($_.Exception.Message)" }
 }
 
 # Run upstream build.py --ci until it exits or the stage deadline hits.
@@ -692,10 +701,10 @@ function New-Manifest([hashtable]$Build) {
         upstreamTag       = $UpstreamTag
         lumoVersion       = $LumoVersion
         applyLumoPatches  = [bool]$ApplyLumoPatches
-        finished          = [bool]$Build.Finished
-        deadlineHit       = [bool]$Build.DeadlineHit
-        buildExitCode     = $Build.ExitCode
-        ninjaProgress     = $Build.NinjaProgress
+        finished          = [bool]$Build['Finished']
+        deadlineHit       = [bool]$Build['DeadlineHit']
+        buildExitCode     = $Build['ExitCode']
+        ninjaProgress     = $Build['NinjaProgress']
         cacheTool         = $script:CacheTool
         cacheSizeMB       = Get-DirSizeMB $script:CacheDir
         checkpointBudgetMB = $CheckpointBudgetMB
@@ -827,6 +836,11 @@ function Save-FinalPackage([hashtable]$Build) {
                    'package only, no Lumo installer yet (known gap, notes section 3.7).'
     }
 
+    $designExt = Join-Path $script:RepoRoot 'patches\design-extension'
+    if (Test-Path $designExt) {
+        Copy-Item $designExt (Join-Path $script:FinalDir 'lumo-design-extension') -Recurse
+        Write-Host 'Bundled Lumo design extension (new tab / agent panel / settings / context menus).'
+    }
     (New-Manifest $Build) | ConvertTo-Json |
         Set-Content (Join-Path $script:FinalDir 'manifest.json') -Encoding utf8
     $sumLines = Get-ChildItem $script:FinalDir -File |
@@ -848,7 +862,7 @@ function Set-FinishedOutput([bool]$Finished) {
 }
 
 # ---------------------------------------------------------------- main
-Write-Host "Lumo Browser staged build - stage $Stage/16, upstream $UpstreamTag, " +
+Write-Host "Lumo Browser staged build - stage $Stage/6, upstream $UpstreamTag, " +
            "version $LumoVersion, patches=$([bool]$ApplyLumoPatches), deadline $DeadlineMinutes min"
 Write-Host 'Free-cache mode: checkpoint is a small compiler-cache artifact, never the build tree.'
 
@@ -858,17 +872,25 @@ Restore-Checkpoint
 Get-Upstream
 Inject-LumoPatches
 Start-CacheServer
+$buildError = $null
 try {
-    $build = Invoke-Build
+    $results = @(Invoke-Build)
+    $build = $results | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+    if (-not $build) { throw 'Invoke-Build returned no result hashtable.' }
+} catch {
+    $buildError = $_
+    $build = @{ Finished = $false; DeadlineHit = $false; ExitCode = $null; NinjaProgress = $null }
+    Write-Warn "Build step failed; checkpointing cache progress before failing: $($_.Exception.Message)"
 } finally {
     Stop-CacheServer
 }
 
-if ($build.Finished) {
+if ($build['Finished'] -and -not $buildError) {
     Save-FinalPackage $build
     Set-FinishedOutput $true
 } else {
     Save-Checkpoint $build
     Set-FinishedOutput $false
 }
+if ($buildError) { throw $buildError }
 Write-Step "Stage $Stage done in $([math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)) min"

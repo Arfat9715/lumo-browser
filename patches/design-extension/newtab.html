@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>New Tab — Lumo</title><link rel="stylesheet" href="lumo.css"></head>
+<body><main style="max-width:860px;margin:12vh auto;padding:24px;text-align:center">
+<div class="logo" style="margin:auto">L</div><h1>Lumo</h1>
+<p style="color:var(--muted)">Search, ask the agent, or open a site.</p>
+<form id="search"><input id="q" style="width:100%;font-size:18px" placeholder="Search or type a URL" autofocus></form>
+<div style="display:flex;gap:12px;justify-content:center;margin-top:24px;flex-wrap:wrap">
+<button data-go="https://www.youtube.com">YouTube</button><button data-go="https://github.com">GitHub</button>
+<button id="agent">AI Agent</button><button id="settings">Settings</button></div>
+<section class="card" style="margin-top:32px;text-align:left"><h2>Important links</h2><div id="links"></div></section>
+</main><script src="newtab.js"></script></body></html>

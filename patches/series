@@ -1,4 +1,5 @@
 # Lumo patch ক্রম (ungoogled-chromium patch বসানোর পরে)
-# শুধু .patch ফাইলগুলোই git apply হবে; বাকিগুলো config/script — patches/README.md দেখো।
+# শুধু যাচাই-যোগ্য .patch এখানে। 0002-default-search.patch খসড়া
+# (placeholder id, context নেই) — series-এ রাখলে build ভাঙবে, তাই বাদ।
+# 0003-native-design.patch.draft-ও বাদ (native design spec, C++ বাকি)।
 0001-branding.patch
-0002-default-search.patch

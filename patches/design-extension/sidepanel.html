@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Lumo Agent</title><link rel="stylesheet" href="lumo.css"></head>
+<body style="padding:16px"><div style="display:flex;gap:12px;align-items:center"><div class="logo">L</div><h2>AI Agent</h2></div>
+<p style="color:var(--muted)">Model picker, task composer and approval gate (design screens 252–257). Connect a provider in Settings; no model is bundled and no key is sent anywhere by this page.</p>
+<label>Model <select id="model" style="width:100%"><option>Choose in Settings</option></select></label>
+<textarea id="task" rows="6" style="width:100%;border-radius:20px;margin-top:12px" placeholder="What should the agent do?"></textarea>
+<button id="run" style="margin-top:12px;background:var(--accent);color:#fff;border:0">Run task</button>
+<div id="out" class="card" style="margin-top:16px">Approval is required before the agent acts on a page.</div>
+<script src="sidepanel.js"></script></body></html>
