@@ -1,30 +1,115 @@
+<div align="center">
+
+<img src="assets/banner.png" alt="Lumo Browser by Arafat Labs" width="100%">
+
 # Lumo Browser
 
-**Lumo Browser by Arafat Labs** — an AI-agent browser built on Chromium
-(via ungoogled-chromium), with its own design, ad blocking, torrent and
-parallel downloads, a Dark Web Access (Tor) window, VPN config import,
-Chrome/Edge extension support, and a choice of search engines with
-**Lumo Search** as the default.
+**The AI-agent browser — private, light, and yours.**
 
-> Status: early development. The Windows build is produced by a staged
-> GitHub Actions workflow (`.github/workflows/build-windows-staged.yml`,
-> manual dispatch only). No release is published yet.
+[![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-orange.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue.svg)](#download)
+[![Status: Early development](https://img.shields.io/badge/status-early%20development-yellow.svg)](#status)
+[![Based on Chromium](https://img.shields.io/badge/based%20on-Chromium-green.svg)](NOTICE.md)
 
-## Layout
+[Download](#download) · [Features](#features) · [Why Lumo](#why-lumo) · [Build](#build-from-source) · [Licence](#licence)
 
-- `patches/` — Lumo patch set and configuration applied on top of the
-  pinned ungoogled-chromium-windows tree.
+<img src="assets/demo.gif" alt="Lumo Browser design preview" width="100%">
+
+<sub>Design preview — real screenshots will replace this when the first build ships.</sub>
+
+</div>
+
+---
+
+## Why Lumo
+
+Most browsers were built for clicking. **Lumo is built for AI agents and
+the people who work with them** — an agent sidebar beside your tabs, every
+AI model in one picker, and privacy defaults that respect you. No account
+required, no tracking, no ads.
+
+Lumo is free and open source, created by **Mohammad Arafat (Arafat Labs)**
+in Bangladesh, with help from Muse. Developers and free testers from
+anywhere are welcome to collaborate — like Linux, this grows together.
+
+## Features
+
+| | |
+|---|---|
+| 🤖 **AI agent sidebar** | An agent that can see and work with the page beside it |
+| 🧠 **Every AI model** | One picker for all current and future models — bring your own key or run a local model; nothing is preselected |
+| 🛡️ **Ad & tracker blocking** | Brave-style blocking system (adblock-rust), on by default |
+| 🔍 **Lumo Search** | Private search by default, plus Google, Bing, DuckDuckGo, Brave Search, Yahoo, Yandex, Ecosia, Startpage and Mojeek to choose from |
+| 🧩 **Extensions** | Chrome and Microsoft Edge extensions, plus Developer mode to load your own |
+| ⬇️ **Fast downloads** | Parallel download in parts, like a download manager, built in |
+| 🧲 **Torrent** | Magnet links and `.torrent` files inside the browser |
+| 🕶️ **Dark Web Access** | A separate Tor window; `.onion` links open only through Tor, never normal DNS |
+| 🌐 **VPN config import** | Bring your own WireGuard/OpenVPN configuration |
+| 🔑 **Passwords** | Saved locally on your PC with Windows encryption — never uploaded |
+| 😴 **Low RAM** | Sleeping tabs keep many tabs open without eating your device |
+| 🔄 **Auto-update** | New versions ask first, then install from inside the browser |
+| 🌍 **Bengali + English** | Made in Bangladesh, for the world |
+
+### Honest limits
+
+- **Google Sync does not work** in any third-party browser (Google closed
+  it in 2021). Gmail, YouTube and Google sign-in inside tabs work normally,
+  like in Brave. Import bookmarks/passwords from Chrome, Edge or Firefox,
+  and back up with a passphrase file — see
+  [docs/GOOGLE-SYNC-PLAN.md](docs/GOOGLE-SYNC-PLAN.md).
+- There is **no free VPN server** — you import your own configuration.
+- Lumo Search is private metasearch; results come from upstream engines,
+  it does not run its own index yet.
+
+## Download
+
+> **No release yet.** The first Windows build is being produced by the
+> staged build workflow. When it is ready, a small installer (about
+> 3–4 MB) will download the browser for you, and it will appear here and
+> in [Releases](https://github.com/Arfat9715/lumo-browser/releases).
+
+Windows first; macOS and Linux are planned after.
+
+## Status
+
+Early development. The agent layer, design, patch set and installer are
+built; the full Chromium Windows build runs in stages on GitHub Actions
+(manual dispatch, free public runners). Nothing here is a finished
+browser yet — please don't download random "Lumo" installers from
+elsewhere.
+
+## Build from source
+
+- `patches/` — Lumo patch set and configuration on top of the pinned
+  ungoogled-chromium-windows tree (branding, default search, privacy,
+  extensions, Dark Web Access, shield, update).
 - `scripts/ci-stage.ps1` — one stage of the staged Windows build.
-- `docs/` — build workflow notes, installer notes, Google account plan.
-- `lumo-stub.nsi` — small online (stub) installer script.
+- `.github/workflows/build-windows-staged.yml` — the staged build
+  (native Windows runner, compiler cache, final package as a Release
+  asset). See [docs/BUILD-WORKFLOW-NOTES.md](docs/BUILD-WORKFLOW-NOTES.md).
+- `lumo-stub.nsi` — small online (stub) installer script; see
+  [docs/INSTALLER.md](docs/INSTALLER.md).
+
+Core is Chromium (C++), ad blocking uses Rust (adblock-rust), and the
+agent layer is TypeScript — each language where it works best.
 
 ## Licence
 
-Lumo Browser is free software under the **GNU Affero General Public
+Lumo's own code is free software under the **GNU Affero General Public
 License v3.0** — see [LICENSE](LICENSE). Upstream components keep their
-own licences — see [NOTICE.md](NOTICE.md).
+own licences (Chromium is BSD, adblock-rust is MPL-2.0, and more) — see
+[NOTICE.md](NOTICE.md). If you distribute a modified Lumo, you must share
+its full source under the same licence.
 
-## Credit
+## Credit & support
 
-Created by **Mohammad Arafat (Arafat Labs)**, with help from Muse.
-Developers and free testers are welcome to collaborate.
+Created by **Mohammad Arafat — Arafat Labs**, with help from Muse.
+Other Arafat Labs projects: [EVP Media](https://github.com/Arfat9715/evp-media),
+[PipBar](https://github.com/Arfat9715/pip-bar),
+[PIP MENU](https://github.com/Arfat9715/pip-menu).
+
+If Lumo helps you, you can support development:
+[Patreon](https://www.patreon.com/c/MohammadArafat) ·
+[NOWPayments](https://nowpayments.io/donation/evpmedia)
+
+<div align="center"><sub>Lumo Browser · Arafat Labs · Free for everyone</sub></div>
