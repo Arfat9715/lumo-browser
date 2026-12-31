@@ -1,0 +1,26 @@
+# Lumo Browser — GN build args (খসড়া, 2026-12-31)
+# ধরন: config। যাচাই বাকি: ungoogled-chromium-এর নিজের flags.gn / windows repo-র
+# args-এর সঙ্গে মিলিয়ে নিতে হবে; flag-এর নাম Chromium version-ভেদে বদলায়।
+# ব্যবহার: gn gen out/Lumo --args="$(cat args.gn)"  (বা out/Lumo/args.gn-এ কপি)
+
+is_official_build = true
+is_debug = false
+symbol_level = 0
+blink_symbol_level = 0
+
+# ungoogled-chromium সাধারণত এগুলো ব্যবহার করে (তাদের flags.gn-ই চূড়ান্ত):
+# use_sysroot = false            # Windows-এ প্রযোজ্য নয়
+# treat_warnings_as_errors = false
+
+# Codec: H.264/AAC চালাতে proprietary codecs লাগে; licence-এর দিকটা
+# release-এর আগে যাচাই করতে হবে (Chromium-এর নিজের সতর্কবার্তা আছে)।
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+
+# Google service বন্ধ রাখা (ungoogled এমনিতেই সরায়; এগুলো belt-and-braces,
+# flag আছে কিনা যাচাই বাকি):
+# enable_google_now = false
+# enable_one_click_signin = false
+
+# Widevine (DRM): licence ছাড়া বসানো যাবে না — ইচ্ছা করে বাদ।
+enable_widevine = false
