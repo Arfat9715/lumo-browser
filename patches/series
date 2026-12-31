@@ -1,0 +1,4 @@
+# Lumo patch ক্রম (ungoogled-chromium patch বসানোর পরে)
+# শুধু .patch ফাইলগুলোই git apply হবে; বাকিগুলো config/script — patches/README.md দেখো।
+0001-branding.patch
+0002-default-search.patch
