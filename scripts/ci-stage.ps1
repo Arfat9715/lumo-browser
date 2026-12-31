@@ -542,7 +542,31 @@ function Start-CacheServer {
     $cacheSizeMB = if ($script:ExternalCacheDir) { 8000 } else { $CompilerCacheSizeMB }
     $env:SCCACHE_CACHE_SIZE = "${cacheSizeMB}M"
     $env:SCCACHE_IDLE_TIMEOUT = '0'
-    Invoke-Logged 'sccache' @('--start-server') | Out-Null
+    # NEVER Start-Process -Wait here (Invoke-Logged): PowerShell -Wait
+    # also waits for DESCENDANT processes, and the sccache server daemon
+    # is a descendant that never exits, so the stage hung forever at
+    # "+2.1 min" before compile even started (run 52931594529, silent
+    # 28+ min). Wait only for the client process itself, max 60s; the
+    # cc_wrapper also auto-starts the server on first compile anyway.
+    Write-Host '> sccache --start-server'
+    $logFile = Join-Path $script:LogDir 'sccache-start.log'
+    $proc = Start-Process -FilePath 'sccache' -ArgumentList '--start-server' `
+        -NoNewWindow -PassThru `
+        -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
+    if (-not $proc.WaitForExit(60000)) {
+        Write-Warn ('sccache --start-server client did not return in 60s; ' +
+                   'continuing - server runs in background.')
+    } elseif ($proc.ExitCode -ne 0) {
+        Write-Warn ("sccache --start-server exited $($proc.ExitCode); " +
+                   'cc_wrapper will auto-start it on first compile.')
+    }
+    foreach ($f in @($logFile, "$logFile.err")) {
+        try {
+            if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
+                Get-Content $f -ErrorAction Stop | ForEach-Object { Write-Host $_ }
+            }
+        } catch { }
+    }
 }
 function Stop-CacheServer {
     if ($script:CacheTool -eq 'sccache') {
@@ -570,6 +594,9 @@ function Invoke-Build {
     # Never install depot_tools: upstream forbids it (notes section 3.4).
 
     $errLog = "$script:BuildLog.err"
+    # Unbuffered, so the periodic progress echo below sees real output
+    # instead of a silent log for the whole stage.
+    $env:PYTHONUNBUFFERED = '1'
     $argString = "build.py --ci -j $Jobs"
     Write-Host "> $script:Python $argString   (cwd: $script:UpstreamDir)"
     $proc = Start-Process -FilePath $script:Python -ArgumentList $argString `
@@ -577,7 +604,26 @@ function Invoke-Build {
         -RedirectStandardOutput $script:BuildLog -RedirectStandardError $errLog
 
     $deadlineHit = $false
+    $nextProgressEcho = (Get-Date).AddMinutes(5)
     while (-not $proc.HasExited) {
+        if ((Get-Date) -ge $nextProgressEcho) {
+            # Echo build progress every 5 min: without this the Actions
+            # log is silent for hours and a hang looks like a build.
+            $nextProgressEcho = (Get-Date).AddMinutes(5)
+            $elapsedMin = [math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)
+            try {
+                $recent = @()
+                foreach ($f in @($script:BuildLog, $errLog)) {
+                    if (Test-Path $f) { $recent += Get-Content $f -Tail 50 -ErrorAction Stop }
+                }
+                $ninja = $recent | Where-Object { $_ -match '\[\d+/\d+\]' } | Select-Object -Last 1
+                $lastLine = $recent | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 1
+                Write-Host "=== [stage $Stage, +$elapsedMin min] build.py still running; last progress: $ninja"
+                Write-Host "    last build log line: $lastLine"
+            } catch {
+                Write-Host "=== [stage $Stage, +$elapsedMin min] build.py still running (log not readable yet)"
+            }
+        }
         if ((Get-Date) -ge $deadline) {
             $deadlineHit = $true
             Write-Warn "Stage deadline reached; stopping build process tree (pid $($proc.Id)). " +
