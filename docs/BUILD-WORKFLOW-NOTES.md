@@ -203,3 +203,24 @@ or a paid VM (feasibility file §4) — no workflow trick fixes 14 GB.
 - Upstream prepare step (Python, SDK 10.0.28000 install): https://github.com/ungoogled-software/ungoogled-chromium-windows/blob/master/.github/actions/prepare/action.yml
 - Artifact storage quota behaviour (500 MB Free, GB-hours, 6–12 h recount, public repos affected): https://superci.dev/blog/github-actions-artifact-storage-quota
 - Runner limits (6 h job, public 4 CPU/16 GB, documented 14 GB disk): https://superci.dev/blog/github-actions-limits
+
+## 9. Pipeline fixes after Run #6 + smoke proof (2027-01-01)
+
+Run #6 (52999563298) failed in Stage 1 pre-build with 0 artifacts and a
+189-byte cache: pre-build steps ran outside checkpoint protection.
+Fixes in `scripts/ci-stage.ps1` + workflow: ALL phases checkpoint + log
+on any failure (phase/error in manifest, log artifact always uploaded,
+7-Zip-missing Compress-Archive fallback, stats never crash the build);
+stage chain uses `always()` so a deadline-failed stage hands off;
+one rolling cache per upstream tag (newest restore, prune to newest 2,
+cache dir capped 4000 MB, checkpoint ≤240 MB / 1-day retention);
+workflow inputs validated via env (no free-string PowerShell injection);
+disk floor 42 GB.
+
+Smoke mode (`smoke_mode=true` dispatch): 2 cheap stages, no clone/SDK.
+Stage 1 compiles a tiny file through sccache; Stage 2 must report
+sccache hits > 0, proving actions/cache resume (checkpoint is
+manifest-only when LUMO_CACHE_DIR is set, so this is the real path).
+Success numbers to record: cache bytes per stage, hits, checkpoint
+size, log artifact present. Only then dispatch the full 6-stage run.
+One run only, never duplicates.
