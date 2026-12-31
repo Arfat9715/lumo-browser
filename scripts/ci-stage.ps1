@@ -379,22 +379,28 @@ function Restore-Checkpoint {
     $manifestPath = Join-Path $script:RestoreDir 'manifest.json'
     if (Test-Path $manifestPath) {
         $m = Get-Content $manifestPath -Raw | ConvertFrom-Json
-        Write-Host "Previous checkpoint: stage $($m.stage), tag $($m.upstreamTag), " +
-                   "patches=$($m.applyLumoPatches), created $($m.createdUtc)"
-        if ($m.upstreamTag -ne $UpstreamTag) {
-            throw "Checkpoint was built for upstream tag $($m.upstreamTag), this run asks $UpstreamTag. " +
+        $mTag = if ($m.PSObject.Properties['upstreamTag']) { $m.upstreamTag } else { $null }
+        $mPatches = if ($m.PSObject.Properties['applyLumoPatches']) { $m.applyLumoPatches } else { $false }
+        Write-Host "Previous checkpoint: tag $mTag, patches=$mPatches"
+        if ($mTag -ne $UpstreamTag) {
+            throw "Checkpoint was built for upstream tag $mTag, this run asks $UpstreamTag. " +
                   'Mixing tags invalidates the cache; start a fresh chain instead.'
         }
-        if ([bool]$m.applyLumoPatches -ne [bool]$ApplyLumoPatches) {
+        if ([bool]$mPatches -ne [bool]$ApplyLumoPatches) {
             throw 'Checkpoint patch setting differs from this run; start a fresh chain instead of mixing.'
         }
     }
 
     $unpackDir = Join-Path $WorkRoot 'restore-unpack'
     Reset-Dir $unpackDir
-    # 7-Zip exit 1 = warning (e.g. locked file), 2+ = fatal.
-    Invoke-Checked $script:SevenZip @('x', $archive, "-o$unpackDir", '-y') `
-        -OkExitCodes @(0, 1) -What '7z extract checkpoint' | Out-Null
+    if ($script:SevenZip) {
+        # 7-Zip exit 1 = warning (e.g. locked file), 2+ = fatal.
+        Invoke-Checked $script:SevenZip @('x', $archive, "-o$unpackDir", '-y') `
+            -OkExitCodes @(0, 1) -What '7z extract checkpoint' | Out-Null
+    } else {
+        # Checkpoint was packed with Compress-Archive fallback (zip format).
+        Expand-Archive -Path $archive -DestinationPath $unpackDir -Force
+    }
 
     $restoredCache = Join-Path $unpackDir 'compiler-cache'
     if (Test-Path $restoredCache) {
@@ -942,10 +948,11 @@ function Invoke-SmokeBuild {
     $smokeDir = Join-Path $WorkRoot 'smoke'
     New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
     $src = Join-Path $smokeDir 'lumo_smoke.cpp'
+    # No #include: cl.exe run without vcvars has no INCLUDE path and would
+    # fail C1083. A self-contained TU still proves the sccache round-trip.
     @(
-        '#include <cstdio>',
         'static int lumo_smoke_value() { return 42; }',
-        'int main() { std::printf("%d\n", lumo_smoke_value()); return 0; }'
+        'int main() { return lumo_smoke_value() == 42 ? 0 : 1; }'
     ) | Set-Content $src -Encoding ascii
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $cl = $null
