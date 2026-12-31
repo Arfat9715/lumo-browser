@@ -1,0 +1,44 @@
+{
+  "_comment": "Lumo privacy defaults. ধরন: config — Chromium-এর initial_preferences ব্যবস্থা (executable-এর পাশে initial_preferences ফাইল রাখলে প্রথম profile তৈরিতে এই মান বসে; user পরে Settings-এ বদলাতে পারে)। যাচাই বাকি: প্রতিটা pref key এই Chromium version-এ আছে কিনা এবং ungoogled ইতিমধ্যে কী সরিয়ে দিয়েছে। অচেনা key Chromium চুপচাপ ignore করে — তাই 'বসিয়েছি' মানেই 'কাজ করছে' নয়, chrome://settings + Preferences ফাইল দেখে যাচাই করতে হবে।",
+  "browser": {
+    "check_default_browser": false,
+    "_note": "Chromium-এর নিজের default-browser infobar ইচ্ছে করে বন্ধ — Lumo-র নিজের first-run popup আসবে (patches/default-browser/DEFAULT-BROWSER.md), দুটো একসঙ্গে নয়। 'এখন নয়' দিলে ৭ দিন পর, মোট সর্বোচ্চ ৩ বার, তারপর আর নয়।"
+  },
+  "profile": {
+    "default_content_setting_values": {
+      "cookies": 1
+    },
+    "block_third_party_cookies": true
+  },
+  "safebrowsing": {
+    "enabled": true,
+    "enhanced": false,
+    "_note": "Safe Browsing চালু কিন্তু Enhanced নয়: Enhanced মানে বেশি URL Google-এ পাঠানো। ungoogled-এ Safe Browsing-এর অবস্থা যাচাই করতে হবে — বন্ধ থাকলে এই key অর্থহীন, তখন user-কে সৎভাবে জানাতে হবে।"
+  },
+  "signin": {
+    "allowed": false
+  },
+  "sync": {
+    "requested": false
+  },
+  "autofill": {
+    "credit_card_enabled": false
+  },
+  "translate": {
+    "enabled": false
+  },
+  "search": {
+    "suggest_enabled": false,
+    "_note": "Address bar-এ টাইপ করার সময় search suggestion-এর জন্য query পাঠানো বন্ধ থেকে শুরু; user চাইলে চালু করতে পারবে। Lumo Search-এর নিজের autocomplete চালু হলে তখন সিদ্ধান্ত আবার দেখা যাবে।"
+  },
+  "enable_do_not_track": true,
+  "metrics_reporting_enabled": false,
+  "user_experience_metrics": {
+    "reporting_enabled": false
+  },
+  "lumo": {
+    "telemetry_enabled": false,
+    "usage_statistics_enabled": false,
+    "_note": "lumo.* pref গুলো এখন শুধু নাম — এগুলো পড়ার কোড (C++ pref registration) এখনো লেখা হয়নি। Lumo-র নিজের কোনো telemetry চালু করার আগে opt-in + privacy পেজ বাধ্যতামূলক।"
+  }
+}
