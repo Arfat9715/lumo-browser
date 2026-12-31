@@ -1,0 +1,16 @@
+{
+  "_comment": "Agent extension preload config. ধরন: config। fork/ থেকে build করা extension dist browser-এর ভেতরে component extension হিসেবে বসবে, যাতে install-এর পরেই Ask Pip sidebar থাকে।",
+  "extension_name": "Pip Assistant (Lumo)",
+  "source_dir": "../../fork/agent/apps/app",
+  "build_command_placeholder": "fork-এর নিজের build নির্দেশ অনুযায়ী (wxt build) — আসল command fork/README-PIP.md দেখে বসাতে হবে",
+  "dist_dir_placeholder": "fork/agent/apps/app/.output/chrome-mv3",
+  "install_path_in_browser": "extensions/lumo_agent/",
+  "component_extension": true,
+  "can_be_disabled_by_user": true,
+  "_notes": [
+    "Component extension সাধারণত user uninstall করতে পারে না; disable করার সুযোগ রাখা Lumo-র সৎ অবস্থান — Chromium-এর component extension-এ সেটা কতটা সম্ভব, base এলে যাচাই করতে হবে। না হলে 'external extension' রাস্তা (registry/JSON দিয়ে বসানো, user সরাতে পারে) বিবেচনা করতে হবে।",
+    "Extension ID স্থির রাখতে manifest-এ key বসাতে হবে; private key repo-তে রাখা যাবে না।",
+    "API key সংরক্ষণের audit (../../API-KEY-AUDIT.md) release gate — সেটা পাশ না করে preload release নয়।",
+    "Licence: agent UI AGPL-3.0 (BrowserOS fork) — release-এর সঙ্গে source প্রকাশ বাধ্যতামূলক।"
+  ]
+}
