@@ -1,0 +1,8 @@
+COMPANY_FULLNAME=Arafat Labs
+COMPANY_SHORTNAME=Arafat Labs
+PRODUCT_FULLNAME=Lumo Browser
+PRODUCT_SHORTNAME=Lumo
+PRODUCT_INSTALLER_FULLNAME=Lumo Browser Installer
+PRODUCT_INSTALLER_SHORTNAME=Lumo Installer
+COPYRIGHT=Copyright @LASTCHANGE_YEAR@ Arafat Labs. Chromium portions Copyright The Chromium Authors (BSD-3-Clause).
+MAC_BUNDLE_ID=com.arafatlabs.lumo
