@@ -1,6 +1,7 @@
 # Lumo Browser branding patch
-# ধরন: আসল patch (unified diff), কিন্তু UNVERIFIED — আসল Chromium source-এ
-# বসিয়ে পরীক্ষা করা হয়নি। BRANDING ফাইলের কাঠামো Chromium-এ দীর্ঘদিনের
+# ধরন: আসল patch (unified diff), কিন্তু Chromium 159.0.8154.112 BRANDING-এর সঙ্গে
+# context মিলিয়ে যাচাই করা (2027-01-01, googlesource raw); আসল build-এ
+# patch apply এখনো পরীক্ষা হয়নি। BRANDING ফাইলের কাঠামো Chromium-এ দীর্ঘদিনের
 # পরিচিত (chrome/app/theme/chromium/BRANDING); তবু version অনুযায়ী
 # context line বদলাতে পারে। না মিললে branding/apply-branding.py ব্যবহার করো,
 # যেটা ফাইলটা সরাসরি লিখে দেয় — সেটাই বেশি নির্ভরযোগ্য রাস্তা।
@@ -12,7 +13,7 @@
 # কিছু আসে না — base এলে চোখে দেখে যাচাই করতে হবে।
 --- a/chrome/app/theme/chromium/BRANDING
 +++ b/chrome/app/theme/chromium/BRANDING
-@@
+@@ -1,10 +1,10 @@
 -COMPANY_FULLNAME=The Chromium Authors
 -COMPANY_SHORTNAME=The Chromium Authors
 -PRODUCT_FULLNAME=Chromium
@@ -29,3 +30,5 @@
 +PRODUCT_INSTALLER_SHORTNAME=Lumo Installer
 +COPYRIGHT=Copyright @LASTCHANGE_YEAR@ Arafat Labs. Chromium portions Copyright The Chromium Authors (BSD-3-Clause).
 +MAC_BUNDLE_ID=com.arafatlabs.lumo
+ MAC_CREATOR_CODE=Cr24
+ MAC_TEAM_ID=
