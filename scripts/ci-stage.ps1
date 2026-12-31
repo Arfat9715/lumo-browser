@@ -152,7 +152,8 @@ function Invoke-Logged {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$ArgumentList = @(),
         [string]$WorkingDirectory = $script:RepoRoot,
-        [string]$LogFile = $null
+        [string]$LogFile = $null,
+        [int]$TimeoutMinutes = 90
     )
     if (-not $LogFile) {
         $LogFile = Join-Path $script:LogDir ("cmd-" + [guid]::NewGuid().ToString('N') + '.log')
@@ -160,9 +161,17 @@ function Invoke-Logged {
     $errFile = "$LogFile.err"
     $argString = ($ArgumentList | ForEach-Object { ConvertTo-QuotedArg $_ }) -join ' '
     Write-Host "> $FilePath $argString"
+    # NEVER -Wait: it also waits for descendant processes (the sccache
+    # daemon hang, run 52931594529). Wait only for this process, with a
+    # hard timeout so a stuck command fails fast instead of eating a stage.
     $proc = Start-Process -FilePath $FilePath -ArgumentList $argString `
-        -WorkingDirectory $WorkingDirectory -NoNewWindow -Wait -PassThru `
+        -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru `
         -RedirectStandardOutput $LogFile -RedirectStandardError $errFile
+    if (-not $proc.WaitForExit($TimeoutMinutes * 60000)) {
+        try { $proc.Kill() } catch { }
+        throw "$FilePath $argString timed out after $TimeoutMinutes min (killed; see $LogFile)."
+    }
+    $proc.WaitForExit()  # flush redirected output
     foreach ($f in @($LogFile, $errFile)) {
         if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
             Get-Content $f | ForEach-Object { Write-Host $_ }
@@ -177,10 +186,11 @@ function Invoke-Checked {
         [string[]]$ArgumentList = @(),
         [string]$WorkingDirectory = $script:RepoRoot,
         [int[]]$OkExitCodes = @(0),
-        [string]$What = $FilePath
+        [string]$What = $FilePath,
+        [int]$TimeoutMinutes = 90
     )
     $code = Invoke-Logged -FilePath $FilePath -ArgumentList $ArgumentList `
-        -WorkingDirectory $WorkingDirectory
+        -WorkingDirectory $WorkingDirectory -TimeoutMinutes $TimeoutMinutes
     if ($OkExitCodes -notcontains $code) {
         throw "$What failed with exit code $code (see log above)."
     }
@@ -246,7 +256,7 @@ function Test-Toolchain {
     # ("Python clang bindings not found") - that is what killed run
     # 52925576446 stage 1 at 33 min. Install first, fail in minute 2.
     Write-Step 'Installing upstream Python deps (httplib2, clang bindings)'
-    Invoke-Checked $script:Python @('-m','pip','install','--disable-pip-version-check','httplib2==0.22.0','clang==21.1.7') -What 'pip install httplib2 clang' | Out-Null
+    Invoke-Checked $script:Python @('-m','pip','install','--disable-pip-version-check','httplib2==0.22.0','clang==21.1.7') -What 'pip install httplib2 clang' -TimeoutMinutes 15 | Out-Null
 
     $script:Git = Find-Tool 'git'
     if (-not $script:Git) { throw 'git not found on PATH.' }
@@ -296,7 +306,8 @@ function Test-Toolchain {
         $sdkInstaller = "$env:TEMP\winsdksetup.exe"
         Invoke-WebRequest -Uri 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $sdkInstaller
         $sdkFeatures = '/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86 OptionId.DesktopCPPArm64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP OptionId.SigningTools /q /norestart /ceip off'
-        $sdkProc = Start-Process -FilePath $sdkInstaller -ArgumentList $sdkFeatures -PassThru -Wait
+        $sdkProc = Start-Process -FilePath $sdkInstaller -ArgumentList $sdkFeatures -PassThru
+        if (-not $sdkProc.WaitForExit(20 * 60000)) { try { $sdkProc.Kill() } catch { }; throw 'winsdksetup.exe timed out after 20 min.' }
         if ($sdkProc.ExitCode -ne 0) { throw "winsdksetup.exe failed with code $($sdkProc.ExitCode)" }
         if (-not (Test-Path "$sdkRoot\10.0.28000.0")) { throw 'SDK 10.0.28000.0 not found after install.' }
         Write-Host 'Windows SDK 10.0.28000.0 installed.'
@@ -412,7 +423,7 @@ function Get-Upstream {
         'clone', '--branch', $UpstreamTag, '--depth', '1',
         '--recurse-submodules', '--shallow-submodules',
         $script:UpstreamUrl, $script:UpstreamDir
-    ) -What "git clone upstream tag $UpstreamTag" | Out-Null
+    ) -What "git clone upstream tag $UpstreamTag" -TimeoutMinutes 30 | Out-Null
     if (-not (Test-Path (Join-Path $script:UpstreamDir 'build.py'))) {
         throw "Clone finished but $script:UpstreamDir\build.py is missing. " +
               'Upstream layout at this tag differs from the notes - stop and re-read upstream.'
