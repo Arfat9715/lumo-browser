@@ -1,0 +1,31 @@
+# Lumo Browser branding patch
+# ধরন: আসল patch (unified diff), কিন্তু UNVERIFIED — আসল Chromium source-এ
+# বসিয়ে পরীক্ষা করা হয়নি। BRANDING ফাইলের কাঠামো Chromium-এ দীর্ঘদিনের
+# পরিচিত (chrome/app/theme/chromium/BRANDING); তবু version অনুযায়ী
+# context line বদলাতে পারে। না মিললে branding/apply-branding.py ব্যবহার করো,
+# যেটা ফাইলটা সরাসরি লিখে দেয় — সেটাই বেশি নির্ভরযোগ্য রাস্তা।
+#
+# নোট: শুধু BRANDING বদলালেই সব জায়গায় নাম বদলায় না। About পেজ, installer,
+# shortcut, default-browser registration — সেগুলো installer/lumo.nsi ও
+# branding/README.md-তে আলাদা করে সামলানো আছে। কিছু string
+# (chrome/app/chromium_strings.grd) build-এর সময় BRANDING থেকে আসে,
+# কিছু আসে না — base এলে চোখে দেখে যাচাই করতে হবে।
+--- a/chrome/app/theme/chromium/BRANDING
++++ b/chrome/app/theme/chromium/BRANDING
+@@
+-COMPANY_FULLNAME=The Chromium Authors
+-COMPANY_SHORTNAME=The Chromium Authors
+-PRODUCT_FULLNAME=Chromium
+-PRODUCT_SHORTNAME=Chromium
+-PRODUCT_INSTALLER_FULLNAME=Chromium Installer
+-PRODUCT_INSTALLER_SHORTNAME=Chromium Installer
+-COPYRIGHT=Copyright @LASTCHANGE_YEAR@ The Chromium Authors. All rights reserved.
+-MAC_BUNDLE_ID=org.chromium.Chromium
++COMPANY_FULLNAME=Arafat Labs
++COMPANY_SHORTNAME=Arafat Labs
++PRODUCT_FULLNAME=Lumo Browser
++PRODUCT_SHORTNAME=Lumo
++PRODUCT_INSTALLER_FULLNAME=Lumo Browser Installer
++PRODUCT_INSTALLER_SHORTNAME=Lumo Installer
++COPYRIGHT=Copyright @LASTCHANGE_YEAR@ Arafat Labs. Chromium portions Copyright The Chromium Authors (BSD-3-Clause).
++MAC_BUNDLE_ID=com.arafatlabs.lumo
