@@ -1,0 +1,44 @@
+# Lumo Search-কে default search provider করা
+# ধরন: patch-খসড়া — UNVERIFIED, compile-test হয়নি, context হাতে মেলাতে হবে।
+# আসল ফাইল: components/search_engines/prepopulated_engines.json
+# (কিছু version-এ .json.in template থেকে generate হয় — কোনটা, base এলে দেখতে হবে।)
+# কাজের ধারণা: তালিকায় Lumo Search entry যোগ + default হিসেবে চিহ্নিত করা।
+# PLACEHOLDER: search.example.com -> আসল domain (search/search-provider.json দেখো)।
+# সতর্কতা: prepopulated_engines-এর schema (id, prepopulate_id, type সংখ্যা)
+# Chromium version-ভেদে বদলায় এবং id সংঘর্ষ হলে build/runtime ভাঙতে পারে।
+# তাই এই diff সরাসরি apply না করে, আসল ফাইল খুলে একই মান বসিয়ে
+# components/search_engines-এর unit test চালানোই ঠিক রাস্তা।
+--- a/components/search_engines/prepopulated_engines.json
++++ b/components/search_engines/prepopulated_engines.json
+@@
++    "lumo_search": {
++      "name": "Lumo Search",
++      "keyword": "lumo",
++      "favicon_url": "https://search.example.com/favicon.ico",
++      "search_url": "https://search.example.com/search?q={searchTerms}",
++      "suggest_url": "https://search.example.com/autocompleter?q={searchTerms}",
++      "type": 0,
++      "id": 0,
++      "prepopulate_id": 0
++    },
+# উপরের id/prepopulate_id 0 placeholder — আসল ফাইলে অব্যবহৃত নম্বর বেছে বসাতে হবে।
+# Default বাছাইয়ের আসল জায়গা (template_url_service / country অনুযায়ী default তালিকা)
+# version অনুযায়ী যাচাই করে সেখানে lumo_search-কে প্রথম/default করতে হবে।
+#
+# --- Search engine picker (2026-12-31) ---
+# পুরো তালিকা: search/search-engines.json (10টা engine, default Lumo,
+# user বদলাতে পারবে)। এই patch-এ যা করতে হবে:
+# 1. lumo_search entry যোগ (উপরে) + দেশভিত্তিক default তালিকায় প্রথম।
+# 2. Chromium-এর নিজের তালিকায় আগে থেকে থাকা Google/Bing/Yahoo/Yandex
+#    রাখা (search_url search-engines.json-এর সঙ্গে মিলিয়ে দেখা)।
+# 3. না-থাকা DuckDuckGo/Brave Search/Ecosia/Startpage/Mojeek একইভাবে
+#    entry যোগ করা — search_url/suggest_url/keyword search-engines.json
+#    থেকে, id/prepopulate_id অব্যবহৃত নম্বর বেছে।
+# 4. Picker UI-তে প্রতিটা engine-এর privacy নোট + "কোথায় ভালো" দেখানো
+#    (search-engines.json-এর privacy_note/best_for) — Chromium-এর stock
+#    Settings UI এটা দেখায় না, WebUI patch লাগবে; ততদিন home search
+#    box-এর picker (fork agent UI) এই নোট দেখায়।
+# 5. User-এর বাছাই update-এ মুছে যাবে না — template_url_service-এর
+#    স্বাভাবিক আচরণ, তবু test করতে হবে।
+# Trademark: অন্য engine-এর নাম শুধু plain text তথ্য হিসেবে; logo/
+# favicon bundle নয়, নিজের brand হিসেবে দাবি নয়।
