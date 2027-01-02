@@ -58,7 +58,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateRange(1, 6)]
+    [ValidateRange(1, 12)]
     [int]$Stage,
 
     [Parameter(Mandatory = $true)]
@@ -982,7 +982,7 @@ function Invoke-SmokeBuild {
 }
 
 # ---------------------------------------------------------------- main
-Write-Host "Lumo Browser staged build - stage $Stage/6, upstream $UpstreamTag, " +
+Write-Host "Lumo Browser staged build - stage $Stage/12, upstream $UpstreamTag, " +
            "version $LumoVersion, patches=$([bool]$ApplyLumoPatches), deadline $DeadlineMinutes min, smoke=$([bool]$SmokeMode)"
 Write-Host 'Free-cache mode: checkpoint is a small compiler-cache artifact, never the build tree.'
 
@@ -1040,3 +1040,9 @@ try {
 }
 if ($buildError) { throw $buildError }
 Write-Step "Stage $Stage done in $([math]::Round(((Get-Date) - $script:StageStart).TotalMinutes, 1)) min"
+# Deadline-hit stage with checkpoint saved is SUCCESS (exit 0), never red.
+# Without explicit exit, the runner pwsh wrapper propagates $LASTEXITCODE
+# from the last native command (e.g. 7z warning = 1) and fails the step:
+# that is what turned run #11 stage 4 red with only 'exit code 1'.
+$global:LASTEXITCODE = 0
+exit 0
