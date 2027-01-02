@@ -1,4 +1,6 @@
-# Lumo Browser - Windows x64 staged build (6 stages, free runners)
+# Lumo Browser - Windows x64 staged build (12 stages, free runners)
+# Run #11: 43.5% ninja after 4 stages (sccache healthy 88% hits) -> 6 stages
+# cannot finish at ~10.9%/stage. Extended to 12; finished=true skips rest.
 # Fixes after Run #6 (52999563298): checkpoint+log on ANY failure,
 # always() stage chain, one rolling cache per tag + prune, smoke mode.
 # Manual trigger only. Artifact only, never a release. No secrets.
@@ -46,7 +48,7 @@ env:
   PYTHONUTF8: "1"
 jobs:
   build-1:
-    name: Stage 1 of 6
+    name: Stage 1 of 12
     runs-on: windows-2022
     timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
     outputs:
@@ -166,7 +168,7 @@ jobs:
             gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
           }
   build-2:
-    name: Stage 2 of 6
+    name: Stage 2 of 12
     needs: build-1
     if: always() && needs.build-1.outputs.finished != 'true'
     runs-on: windows-2022
@@ -295,7 +297,7 @@ jobs:
           $id = "${{ needs.build-1.outputs.checkpoint_id }}"
           if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
   build-3:
-    name: Stage 3 of 6
+    name: Stage 3 of 12
     needs: build-2
     if: always() && needs.build-2.outputs.finished != 'true' && !inputs.smoke_mode
     runs-on: windows-2022
@@ -424,7 +426,7 @@ jobs:
           $id = "${{ needs.build-2.outputs.checkpoint_id }}"
           if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
   build-4:
-    name: Stage 4 of 6
+    name: Stage 4 of 12
     needs: build-3
     if: always() && needs.build-3.outputs.finished != 'true' && !inputs.smoke_mode
     runs-on: windows-2022
@@ -553,7 +555,7 @@ jobs:
           $id = "${{ needs.build-3.outputs.checkpoint_id }}"
           if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
   build-5:
-    name: Stage 5 of 6
+    name: Stage 5 of 12
     needs: build-4
     if: always() && needs.build-4.outputs.finished != 'true' && !inputs.smoke_mode
     runs-on: windows-2022
@@ -682,7 +684,7 @@ jobs:
           $id = "${{ needs.build-4.outputs.checkpoint_id }}"
           if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
   build-6:
-    name: Stage 6 of 6
+    name: Stage 6 of 12
     needs: build-5
     if: always() && needs.build-5.outputs.finished != 'true' && !inputs.smoke_mode
     runs-on: windows-2022
@@ -810,3 +812,782 @@ jobs:
         run: |
           $id = "${{ needs.build-5.outputs.checkpoint_id }}"
           if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+  build-7:
+    name: Stage 7 of 12
+    needs: build-6
+    if: always() && needs.build-6.outputs.finished != 'true' && !inputs.smoke_mode
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Validate inputs (no free-string injection into PowerShell)
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+          IN_DEADLINE: ${{ inputs.stage_deadline_minutes }}
+        run: |
+          if ($env:IN_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad upstream_tag format" }
+          if ($env:IN_VER -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad lumo_version format" }
+          $d = [double]$env:IN_DEADLINE
+          if ($d -lt 5 -or $d -gt 340) { throw "stage_deadline_minutes out of range 5-340" }
+          Write-Host "inputs ok: tag=$env:IN_TAG version=$env:IN_VER deadline=$d smoke=${{ inputs.smoke_mode }}"
+      - name: Checkout Lumo patch set
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Restore sccache compiler cache (rolling, newest for tag)
+        id: cache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-rolling-never-exact
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-
+      - name: Restore checkpoint from stage 6
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-6
+          path: ${{ env.LUMO_RESTORE_DIR }}
+      - name: Build stage 7
+        id: stage
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+        run: |
+          $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
+          $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          ./scripts/ci-stage.ps1 -Stage 7 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
+      - name: Check checkpoint exists
+        id: checkpoint-check
+        if: always()
+        shell: pwsh
+        run: |
+          $exists = Test-Path "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "checkpoint bytes: $((Get-Item "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z").Length)" }
+          Write-Host "checkpoint exists: $exists"
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: always() && steps.stage.outputs.finished != 'true' && steps.checkpoint-check.outputs.exists == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-7
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Upload stage logs (always, diagnosable without auth)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-logs-${{ github.run_id }}-7
+          path: ${{ env.LUMO_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload final package (not a release)
+        if: always() && steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Report cache size
+        if: always()
+        shell: pwsh
+        run: |
+          $bytes = 0
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
+          Write-Host "CACHE_BYTES stage=7 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
+      - name: Save sccache compiler cache (always, rolling)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-7
+      - name: Prune old sccache caches (keep newest 2, total well under 10 GB)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          $caches = gh api "repos/${{ github.repository }}/actions/caches?per_page=100" | ConvertFrom-Json
+          $mine = @($caches.actions_caches | Where-Object { $_.key -like "lumo-sccache-$env:IN_TAG-*" } | Sort-Object created_at -Descending)
+          Write-Host "lumo caches for tag: $($mine.Count); total bytes: $(($mine | Measure-Object size_in_bytes -Sum).Sum)"
+          foreach ($old in ($mine | Select-Object -Skip 2)) {
+            Write-Host "deleting old cache $($old.key) ($($old.size_in_bytes) bytes)"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
+          }
+      - name: Delete stage 6 checkpoint
+        if: always() && steps.checkpoint-check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-6.outputs.checkpoint_id }}"
+          if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+  build-8:
+    name: Stage 8 of 12
+    needs: build-7
+    if: always() && needs.build-7.outputs.finished != 'true' && !inputs.smoke_mode
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Validate inputs (no free-string injection into PowerShell)
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+          IN_DEADLINE: ${{ inputs.stage_deadline_minutes }}
+        run: |
+          if ($env:IN_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad upstream_tag format" }
+          if ($env:IN_VER -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad lumo_version format" }
+          $d = [double]$env:IN_DEADLINE
+          if ($d -lt 5 -or $d -gt 340) { throw "stage_deadline_minutes out of range 5-340" }
+          Write-Host "inputs ok: tag=$env:IN_TAG version=$env:IN_VER deadline=$d smoke=${{ inputs.smoke_mode }}"
+      - name: Checkout Lumo patch set
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Restore sccache compiler cache (rolling, newest for tag)
+        id: cache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-rolling-never-exact
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-
+      - name: Restore checkpoint from stage 7
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-7
+          path: ${{ env.LUMO_RESTORE_DIR }}
+      - name: Build stage 8
+        id: stage
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+        run: |
+          $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
+          $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          ./scripts/ci-stage.ps1 -Stage 8 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
+      - name: Check checkpoint exists
+        id: checkpoint-check
+        if: always()
+        shell: pwsh
+        run: |
+          $exists = Test-Path "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "checkpoint bytes: $((Get-Item "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z").Length)" }
+          Write-Host "checkpoint exists: $exists"
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: always() && steps.stage.outputs.finished != 'true' && steps.checkpoint-check.outputs.exists == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-8
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Upload stage logs (always, diagnosable without auth)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-logs-${{ github.run_id }}-8
+          path: ${{ env.LUMO_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload final package (not a release)
+        if: always() && steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Report cache size
+        if: always()
+        shell: pwsh
+        run: |
+          $bytes = 0
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
+          Write-Host "CACHE_BYTES stage=8 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
+      - name: Save sccache compiler cache (always, rolling)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-8
+      - name: Prune old sccache caches (keep newest 2, total well under 10 GB)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          $caches = gh api "repos/${{ github.repository }}/actions/caches?per_page=100" | ConvertFrom-Json
+          $mine = @($caches.actions_caches | Where-Object { $_.key -like "lumo-sccache-$env:IN_TAG-*" } | Sort-Object created_at -Descending)
+          Write-Host "lumo caches for tag: $($mine.Count); total bytes: $(($mine | Measure-Object size_in_bytes -Sum).Sum)"
+          foreach ($old in ($mine | Select-Object -Skip 2)) {
+            Write-Host "deleting old cache $($old.key) ($($old.size_in_bytes) bytes)"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
+          }
+      - name: Delete stage 7 checkpoint
+        if: always() && steps.checkpoint-check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-7.outputs.checkpoint_id }}"
+          if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+  build-9:
+    name: Stage 9 of 12
+    needs: build-8
+    if: always() && needs.build-8.outputs.finished != 'true' && !inputs.smoke_mode
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Validate inputs (no free-string injection into PowerShell)
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+          IN_DEADLINE: ${{ inputs.stage_deadline_minutes }}
+        run: |
+          if ($env:IN_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad upstream_tag format" }
+          if ($env:IN_VER -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad lumo_version format" }
+          $d = [double]$env:IN_DEADLINE
+          if ($d -lt 5 -or $d -gt 340) { throw "stage_deadline_minutes out of range 5-340" }
+          Write-Host "inputs ok: tag=$env:IN_TAG version=$env:IN_VER deadline=$d smoke=${{ inputs.smoke_mode }}"
+      - name: Checkout Lumo patch set
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Restore sccache compiler cache (rolling, newest for tag)
+        id: cache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-rolling-never-exact
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-
+      - name: Restore checkpoint from stage 8
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-8
+          path: ${{ env.LUMO_RESTORE_DIR }}
+      - name: Build stage 9
+        id: stage
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+        run: |
+          $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
+          $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          ./scripts/ci-stage.ps1 -Stage 9 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
+      - name: Check checkpoint exists
+        id: checkpoint-check
+        if: always()
+        shell: pwsh
+        run: |
+          $exists = Test-Path "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "checkpoint bytes: $((Get-Item "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z").Length)" }
+          Write-Host "checkpoint exists: $exists"
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: always() && steps.stage.outputs.finished != 'true' && steps.checkpoint-check.outputs.exists == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-9
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Upload stage logs (always, diagnosable without auth)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-logs-${{ github.run_id }}-9
+          path: ${{ env.LUMO_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload final package (not a release)
+        if: always() && steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Report cache size
+        if: always()
+        shell: pwsh
+        run: |
+          $bytes = 0
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
+          Write-Host "CACHE_BYTES stage=9 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
+      - name: Save sccache compiler cache (always, rolling)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-9
+      - name: Prune old sccache caches (keep newest 2, total well under 10 GB)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          $caches = gh api "repos/${{ github.repository }}/actions/caches?per_page=100" | ConvertFrom-Json
+          $mine = @($caches.actions_caches | Where-Object { $_.key -like "lumo-sccache-$env:IN_TAG-*" } | Sort-Object created_at -Descending)
+          Write-Host "lumo caches for tag: $($mine.Count); total bytes: $(($mine | Measure-Object size_in_bytes -Sum).Sum)"
+          foreach ($old in ($mine | Select-Object -Skip 2)) {
+            Write-Host "deleting old cache $($old.key) ($($old.size_in_bytes) bytes)"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
+          }
+      - name: Delete stage 8 checkpoint
+        if: always() && steps.checkpoint-check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-8.outputs.checkpoint_id }}"
+          if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+  build-10:
+    name: Stage 10 of 12
+    needs: build-9
+    if: always() && needs.build-9.outputs.finished != 'true' && !inputs.smoke_mode
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Validate inputs (no free-string injection into PowerShell)
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+          IN_DEADLINE: ${{ inputs.stage_deadline_minutes }}
+        run: |
+          if ($env:IN_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad upstream_tag format" }
+          if ($env:IN_VER -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad lumo_version format" }
+          $d = [double]$env:IN_DEADLINE
+          if ($d -lt 5 -or $d -gt 340) { throw "stage_deadline_minutes out of range 5-340" }
+          Write-Host "inputs ok: tag=$env:IN_TAG version=$env:IN_VER deadline=$d smoke=${{ inputs.smoke_mode }}"
+      - name: Checkout Lumo patch set
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Restore sccache compiler cache (rolling, newest for tag)
+        id: cache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-rolling-never-exact
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-
+      - name: Restore checkpoint from stage 9
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-9
+          path: ${{ env.LUMO_RESTORE_DIR }}
+      - name: Build stage 10
+        id: stage
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+        run: |
+          $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
+          $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          ./scripts/ci-stage.ps1 -Stage 10 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
+      - name: Check checkpoint exists
+        id: checkpoint-check
+        if: always()
+        shell: pwsh
+        run: |
+          $exists = Test-Path "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "checkpoint bytes: $((Get-Item "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z").Length)" }
+          Write-Host "checkpoint exists: $exists"
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: always() && steps.stage.outputs.finished != 'true' && steps.checkpoint-check.outputs.exists == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-10
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Upload stage logs (always, diagnosable without auth)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-logs-${{ github.run_id }}-10
+          path: ${{ env.LUMO_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload final package (not a release)
+        if: always() && steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Report cache size
+        if: always()
+        shell: pwsh
+        run: |
+          $bytes = 0
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
+          Write-Host "CACHE_BYTES stage=10 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
+      - name: Save sccache compiler cache (always, rolling)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-10
+      - name: Prune old sccache caches (keep newest 2, total well under 10 GB)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          $caches = gh api "repos/${{ github.repository }}/actions/caches?per_page=100" | ConvertFrom-Json
+          $mine = @($caches.actions_caches | Where-Object { $_.key -like "lumo-sccache-$env:IN_TAG-*" } | Sort-Object created_at -Descending)
+          Write-Host "lumo caches for tag: $($mine.Count); total bytes: $(($mine | Measure-Object size_in_bytes -Sum).Sum)"
+          foreach ($old in ($mine | Select-Object -Skip 2)) {
+            Write-Host "deleting old cache $($old.key) ($($old.size_in_bytes) bytes)"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
+          }
+      - name: Delete stage 9 checkpoint
+        if: always() && steps.checkpoint-check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-9.outputs.checkpoint_id }}"
+          if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+  build-11:
+    name: Stage 11 of 12
+    needs: build-10
+    if: always() && needs.build-10.outputs.finished != 'true' && !inputs.smoke_mode
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Validate inputs (no free-string injection into PowerShell)
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+          IN_DEADLINE: ${{ inputs.stage_deadline_minutes }}
+        run: |
+          if ($env:IN_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad upstream_tag format" }
+          if ($env:IN_VER -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad lumo_version format" }
+          $d = [double]$env:IN_DEADLINE
+          if ($d -lt 5 -or $d -gt 340) { throw "stage_deadline_minutes out of range 5-340" }
+          Write-Host "inputs ok: tag=$env:IN_TAG version=$env:IN_VER deadline=$d smoke=${{ inputs.smoke_mode }}"
+      - name: Checkout Lumo patch set
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Restore sccache compiler cache (rolling, newest for tag)
+        id: cache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-rolling-never-exact
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-
+      - name: Restore checkpoint from stage 10
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-10
+          path: ${{ env.LUMO_RESTORE_DIR }}
+      - name: Build stage 11
+        id: stage
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+        run: |
+          $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
+          $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          ./scripts/ci-stage.ps1 -Stage 11 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
+      - name: Check checkpoint exists
+        id: checkpoint-check
+        if: always()
+        shell: pwsh
+        run: |
+          $exists = Test-Path "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "checkpoint bytes: $((Get-Item "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z").Length)" }
+          Write-Host "checkpoint exists: $exists"
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: always() && steps.stage.outputs.finished != 'true' && steps.checkpoint-check.outputs.exists == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-11
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Upload stage logs (always, diagnosable without auth)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-logs-${{ github.run_id }}-11
+          path: ${{ env.LUMO_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload final package (not a release)
+        if: always() && steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Report cache size
+        if: always()
+        shell: pwsh
+        run: |
+          $bytes = 0
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
+          Write-Host "CACHE_BYTES stage=11 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
+      - name: Save sccache compiler cache (always, rolling)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-11
+      - name: Prune old sccache caches (keep newest 2, total well under 10 GB)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          $caches = gh api "repos/${{ github.repository }}/actions/caches?per_page=100" | ConvertFrom-Json
+          $mine = @($caches.actions_caches | Where-Object { $_.key -like "lumo-sccache-$env:IN_TAG-*" } | Sort-Object created_at -Descending)
+          Write-Host "lumo caches for tag: $($mine.Count); total bytes: $(($mine | Measure-Object size_in_bytes -Sum).Sum)"
+          foreach ($old in ($mine | Select-Object -Skip 2)) {
+            Write-Host "deleting old cache $($old.key) ($($old.size_in_bytes) bytes)"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
+          }
+      - name: Delete stage 10 checkpoint
+        if: always() && steps.checkpoint-check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-10.outputs.checkpoint_id }}"
+          if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+  build-12:
+    name: Stage 12 of 12
+    needs: build-11
+    if: always() && needs.build-11.outputs.finished != 'true' && !inputs.smoke_mode
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.smoke_mode && 90 || 355 }}
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+      checkpoint_id: ${{ steps.upload-checkpoint.outputs.artifact-id }}
+    steps:
+      - name: Validate inputs (no free-string injection into PowerShell)
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+          IN_DEADLINE: ${{ inputs.stage_deadline_minutes }}
+        run: |
+          if ($env:IN_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad upstream_tag format" }
+          if ($env:IN_VER -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "Bad lumo_version format" }
+          $d = [double]$env:IN_DEADLINE
+          if ($d -lt 5 -or $d -gt 340) { throw "stage_deadline_minutes out of range 5-340" }
+          Write-Host "inputs ok: tag=$env:IN_TAG version=$env:IN_VER deadline=$d smoke=${{ inputs.smoke_mode }}"
+      - name: Checkout Lumo patch set
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Restore sccache compiler cache (rolling, newest for tag)
+        id: cache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-rolling-never-exact
+          restore-keys: |
+            lumo-sccache-${{ inputs.upstream_tag }}-
+      - name: Restore checkpoint from stage 11
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-11
+          path: ${{ env.LUMO_RESTORE_DIR }}
+      - name: Build stage 12
+        id: stage
+        shell: pwsh
+        env:
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_VER: ${{ inputs.lumo_version }}
+        run: |
+          $deadline = ${{ inputs.smoke_mode && 20 || inputs.stage_deadline_minutes }}
+          $smoke = [bool]::Parse("${{ inputs.smoke_mode }}")
+          $applyPatches = [bool]::Parse("${{ inputs.apply_lumo_patches }}")
+          foreach ($d in @($env:LUMO_LOG_DIR, $env:LUMO_CACHE_DIR, $env:LUMO_CHECKPOINT_DIR, $env:LUMO_FINAL_DIR)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+          ./scripts/ci-stage.ps1 -Stage 12 -UpstreamTag $env:IN_TAG -LumoVersion $env:IN_VER -ApplyLumoPatches:$applyPatches -DeadlineMinutes $deadline -SmokeMode:$smoke
+      - name: Check checkpoint exists
+        id: checkpoint-check
+        if: always()
+        shell: pwsh
+        run: |
+          $exists = Test-Path "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z"
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "checkpoint bytes: $((Get-Item "$env:LUMO_CHECKPOINT_DIR\checkpoint.7z").Length)" }
+          Write-Host "checkpoint exists: $exists"
+      - name: Upload checkpoint for next stage
+        id: upload-checkpoint
+        if: always() && steps.stage.outputs.finished != 'true' && steps.checkpoint-check.outputs.exists == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-stage-${{ github.run_id }}-12
+          path: ${{ env.LUMO_CHECKPOINT_DIR }}
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Upload stage logs (always, diagnosable without auth)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-logs-${{ github.run_id }}-12
+          path: ${{ env.LUMO_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload final package (not a release)
+        if: always() && steps.stage.outputs.finished == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lumo-win-x64-final-${{ inputs.lumo_version }}-${{ github.run_id }}
+          path: ${{ env.LUMO_FINAL_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+      - name: Report cache size
+        if: always()
+        shell: pwsh
+        run: |
+          $bytes = 0
+          if (Test-Path $env:LUMO_CACHE_DIR) { $f = @(Get-ChildItem $env:LUMO_CACHE_DIR -Recurse -File -ErrorAction SilentlyContinue); if ($f.Count -gt 0) { $bytes = ($f | Measure-Object Length -Sum).Sum } }
+          Write-Host "CACHE_BYTES stage=12 bytes=$bytes restored-key=${{ steps.cache-restore.outputs.cache-matched-key }}"
+      - name: Save sccache compiler cache (always, rolling)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.LUMO_CACHE_DIR }}
+          key: lumo-sccache-${{ inputs.upstream_tag }}-${{ github.run_id }}-12
+      - name: Prune old sccache caches (keep newest 2, total well under 10 GB)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          $caches = gh api "repos/${{ github.repository }}/actions/caches?per_page=100" | ConvertFrom-Json
+          $mine = @($caches.actions_caches | Where-Object { $_.key -like "lumo-sccache-$env:IN_TAG-*" } | Sort-Object created_at -Descending)
+          Write-Host "lumo caches for tag: $($mine.Count); total bytes: $(($mine | Measure-Object size_in_bytes -Sum).Sum)"
+          foreach ($old in ($mine | Select-Object -Skip 2)) {
+            Write-Host "deleting old cache $($old.key) ($($old.size_in_bytes) bytes)"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$($old.id)" | Out-Null
+          }
+      - name: Delete stage 11 checkpoint
+        if: always() && steps.checkpoint-check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = "${{ needs.build-11.outputs.checkpoint_id }}"
+          if ($id) { gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" }
+      - name: Fail loudly if still unfinished after stage 12
+        if: always() && steps.stage.outputs.finished != 'true'
+        shell: pwsh
+        run: |
+          throw "Build not finished after 12 stages. Checkpoint/cache saved; dispatch again to continue from cache, or investigate sccache hits in stage logs."
